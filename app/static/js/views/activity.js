@@ -208,10 +208,10 @@ export async function renderActivity(container, _route, ctx) {
       page.appendChild(queueCard);
     }
 
-    const leftCol = el("div", { class: "dashboard-col" });
-    const rightCol = el("div", { class: "dashboard-col" });
+    // Single column layout for dashboard content
+    const dashboardContent = el("div", { class: "dashboard-stack" });
 
-    // Upcoming scheduled tasks (top-left)
+    // Upcoming scheduled tasks
     const upCard = el(
       "section",
       { class: "fl-card stack" },
@@ -272,9 +272,9 @@ export async function renderActivity(container, _route, ctx) {
         );
       }
     }
-    leftCol.appendChild(upCard);
+    dashboardContent.appendChild(upCard);
 
-    // Site health (left column below upcoming tasks; configured sites only)
+    // Site health (below upcoming tasks; configured sites only)
     const configuredSites = siteHealth.filter((s) => s && s.configured);
     if (configuredSites.length) {
       const rank = { error: 0, warn: 1, ok: 2, unknown: 3 };
@@ -286,7 +286,7 @@ export async function renderActivity(container, _route, ctx) {
       });
       const visibleSites = sortedSites.slice(0, 8);
 
-      leftCol.appendChild(
+      dashboardContent.appendChild(
         el(
           "section",
           { class: "fl-card stack" },
@@ -354,9 +354,9 @@ export async function renderActivity(container, _route, ctx) {
         );
       }
     }
-    rightCol.appendChild(recentCard);
+    dashboardContent.appendChild(recentCard);
 
-    page.appendChild(el("div", { class: "dashboard-grid" }, leftCol, rightCol));
+    page.appendChild(dashboardContent);
     container.replaceChildren(page);
   }
 

@@ -126,10 +126,14 @@
     --r-xl: 12px;
     --r-full: 9999px;
 
-    --nav-w: 156px;
+    --nav-w: 180px;
     --nav-w-collapsed: 52px;
     --titlebar-h: 48px;
-    --content-max: 1320px;
+    --content-max: 1240px;
+
+    /* Spacing */
+    --gap-sm: 12px;
+    --gap-md: 16px;
 
     /* Type */
     --font: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI",
@@ -301,7 +305,7 @@
     inline-size: 26px;
     block-size: 26px;
     flex: none;
-    border-radius: 7px;
+    border-radius: var(--r-md);
     color: #fff;
     background:
       linear-gradient(140deg, light-dark(#1378d8, #2f9bef) 0%, light-dark(#005fb8, #0e6fb5) 100%);
@@ -314,7 +318,7 @@
   .fl-app-badge.lg {
     inline-size: 44px;
     block-size: 44px;
-    border-radius: 11px;
+    border-radius: var(--r-lg);
   }
   .fl-app-badge.lg svg {
     inline-size: 24px;
@@ -1174,7 +1178,7 @@
     inline-size: 16px;
     block-size: 16px;
     padding: 0;
-    border-radius: 999px;
+    border-radius: var(--r-full);
     border: 1px solid var(--stroke-control);
     background: var(--fill-subtle);
     color: var(--text-2);
@@ -2441,7 +2445,7 @@
   .health-bar {
     inline-size: 5px;
     block-size: 11px;
-    border-radius: 2px;
+    border-radius: var(--r-xs);
     background: var(--stroke-strong);
     transition: block-size 140ms ease;
   }
@@ -2482,8 +2486,21 @@
   /* ---- Dashboard ---- */
   .stats-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-    gap: 12px;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: var(--gap-md);
+    max-width: 100%;
+  }
+
+  @media (min-width: 1200px) {
+    .stats-grid {
+      grid-template-columns: repeat(4, 1fr);
+    }
+  }
+
+  @media (max-width: 768px) {
+    .stats-grid {
+      grid-template-columns: 1fr;
+    }
   }
 
   .fl-stat-card {
@@ -2502,9 +2519,9 @@
     position: absolute;
     inset-inline: 0;
     inset-block-start: 0;
-    block-size: 2px;
+    block-size: 3px;
     background: var(--accent);
-    opacity: 0.55;
+    opacity: 0.75;
   }
   .fl-stat-card.ok::after { background: var(--ok); }
   .fl-stat-card.warn::after { background: var(--warn); }
@@ -2565,17 +2582,12 @@
     flex-wrap: wrap;
   }
 
-  .dashboard-grid {
-    display: grid;
-    grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
-    gap: 16px;
-    align-items: start;
-  }
-  .dashboard-col {
+  .dashboard-stack {
     display: flex;
     flex-direction: column;
-    gap: 16px;
-    min-inline-size: 0;
+    gap: var(--gap-md);
+    max-inline-size: 960px;
+    margin-inline: auto;
   }
   @container (width < 980px) {
     .dashboard-grid {
@@ -3537,7 +3549,7 @@
   /* ---- Settings ---- */
   .settings-layout {
     display: grid;
-    grid-template-columns: 236px minmax(0, 1fr);
+    grid-template-columns: 160px minmax(0, 1fr);
     gap: 20px;
     align-items: start;
   }
@@ -4497,7 +4509,7 @@
   align-items: center;
   gap: 4px;
   padding: 2px 7px;
-  border-radius: 999px;
+  border-radius: var(--r-full);
   font-size: 0.72rem;
   border: 1px solid var(--stroke);
   background: var(--card);

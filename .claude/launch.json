@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "gallery-dl-manager",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["-m", "uvicorn", "app.api:create_app", "--factory", "--port", "7979", "--host", "127.0.0.1"],
+      "port": 7979
+    }
+  ]
+}
