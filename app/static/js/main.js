@@ -216,14 +216,14 @@ function renderAlertsUI() {
       { class: `fl-alert-card${isUnread ? " unread" : ""}` },
       el(
         "div",
-        { class: "row-actions between", style: { alignItems: "flex-start" } },
+        { class: "alert-card-head" },
         el(
           "div",
           { class: "alert-main" },
           el("span", { class: `health-dot ${severityCls === "err" ? "error" : severityCls === "warn" ? "warn" : "ok"}`, style: { marginTop: "6px" } }),
           el(
             "div",
-            { class: "stack xs-gap", style: { minWidth: 0 } },
+            { class: "alert-body" },
             el(
               "div",
               { class: "row-actions xs-gap" },
@@ -235,10 +235,9 @@ function renderAlertsUI() {
         ),
         el("button", {
           type: "button",
-          class: "fl-icon-btn",
+          class: "fl-icon-btn alert-dismiss-btn",
           title: "删除此通知",
           "aria-label": "删除此通知",
-          style: { width: "26px", height: "26px" },
           onClick: async (e) => {
             e.stopPropagation();
             try {
@@ -253,7 +252,7 @@ function renderAlertsUI() {
       act
         ? el(
             "div",
-            { class: "row-actions", style: { paddingInlineStart: "15px" } },
+            { class: "alert-card-foot" },
             el("button", {
               type: "button",
               class: `fl-btn xs${severityCls === "err" ? " danger" : ""}`,
@@ -264,7 +263,7 @@ function renderAlertsUI() {
                 document.getElementById("alerts-popover")?.hidePopover?.();
                 navigate(act.route);
               },
-            }, act.label)
+            }, el("span", null, act.label))
           )
         : null
     );
@@ -286,9 +285,6 @@ async function refreshAlerts() {
 }
 
 function initHeaderActions() {
-  const openDownload = () => openDownloadDrawer();
-  document.getElementById("open-download-btn-mobile")?.addEventListener("click", openDownload);
-
   const schedBtn = document.getElementById("scheduler-pill");
   schedBtn?.addEventListener("click", async () => {
     const isPaused = schedBtn.dataset.paused === "1";
