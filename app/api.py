@@ -7,11 +7,13 @@ import copy
 import hashlib
 import ipaddress
 import json
+import logging
 import mimetypes
 import os
 import re
 import socket
 import sqlite3
+import time
 import urllib.parse
 import urllib.request
 import uuid
@@ -350,20 +352,27 @@ def create_app(db: Database | None = None) -> Starlette:
             return None
         return _guard_api(request)
 
+    _health_cache: dict[str, Any] = {"data": None, "expires_at": 0.0}
+
     async def health(_request: Request) -> Response:
+        now = time.time()
+        if _health_cache["expires_at"] > now:
+            return JSONResponse(_health_cache["data"])
+
         settings = get_app_settings(database)
         with database.session() as conn:
             running = conn.execute("SELECT COUNT(*) FROM runs WHERE status = 'running'").fetchone()[0]
             queued = conn.execute("SELECT COUNT(*) FROM runs WHERE status = 'queued'").fetchone()[0]
-        return JSONResponse(
-            {
-                "status": "ok",
-                "scheduler_paused": settings["scheduler_paused"],
-                "running_count": running,
-                "queued_count": queued,
-                "versions": get_versions(),
-            }
-        )
+        result = {
+            "status": "ok",
+            "scheduler_paused": settings["scheduler_paused"],
+            "running_count": running,
+            "queued_count": queued,
+            "versions": get_versions(),
+        }
+        _health_cache["data"] = result
+        _health_cache["expires_at"] = now + 5.0
+        return JSONResponse(result)
 
     async def page_index(request: Request) -> Response:
         if not is_auth_disabled():
@@ -505,9 +514,16 @@ def create_app(db: Database | None = None) -> Starlette:
                 "SELECT COALESCE(SUM(downloaded_count), 0) FROM runs WHERE created_at >= ? AND simulate = 0",
                 (week_start,),
             ).fetchone()[0]
-            task_total = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
-            task_enabled = conn.execute("SELECT COUNT(*) FROM tasks WHERE enabled = 1").fetchone()[0]
-            task_failing = conn.execute("SELECT COUNT(*) FROM tasks WHERE consecutive_failures > 0").fetchone()[0]
+            task_stats = conn.execute("""
+                SELECT
+                    COUNT(*) as total,
+                    SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END) as enabled,
+                    SUM(CASE WHEN consecutive_failures > 0 THEN 1 ELSE 0 END) as failing
+                FROM tasks
+            """).fetchone()
+            task_total = task_stats['total']
+            task_enabled = task_stats['enabled']
+            task_failing = task_stats['failing']
             enabled_rows = conn.execute(
                 "SELECT id, name, cron_expr, last_status FROM tasks WHERE enabled = 1 ORDER BY id ASC"
             ).fetchall()
@@ -2418,4 +2434,17 @@ def create_app(db: Database | None = None) -> Starlette:
         Mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static"),
     ]
 
-    return Starlette(routes=routes, lifespan=lifespan)
+    app = Starlette(routes=routes, lifespan=lifespan)
+
+    @app.middleware("http")
+    async def log_requests(request: Request, call_next):
+        start = time.time()
+        response = await call_next(request)
+        duration = time.time() - start
+        if duration > 1.0:
+            logging.warning(
+                f"Slow request: {request.method} {request.url.path} took {duration:.2f}s"
+            )
+        return response
+
+    return app

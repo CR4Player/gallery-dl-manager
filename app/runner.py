@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import shlex
@@ -220,12 +221,13 @@ class TaskManager:
         self.cancelled_runs: set[int] = set()
         self.subscribers: dict[int, set[asyncio.Queue[dict[str, Any]]]] = {}
         self.global_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self._overflow_count: dict[int, int] = {}
         self._workers: list[asyncio.Task[Any]] = []
         self._target_concurrency: int = 1
         self._next_worker_id: int = 0
         self._scheduler_task: asyncio.Task[Any] | None = None
         self._stop_event = asyncio.Event()
-        self._last_cleanup_day: str = ""
+        self._cleanup_done_today: bool = False
 
     @property
     def logs_dir(self) -> Path:
@@ -262,6 +264,12 @@ class TaskManager:
     def _emit_run_event(self, run_id: int, event: dict[str, Any]) -> None:
         for q in list(self.subscribers.get(run_id, ())):
             if q.full():
+                self._overflow_count[run_id] = self._overflow_count.get(run_id, 0) + 1
+                if self._overflow_count[run_id] % 50 == 1:
+                    logging.warning(
+                        f"SSE queue overflow for run #{run_id}: "
+                        f"{self._overflow_count[run_id]} events dropped"
+                    )
                 try:
                     q.get_nowait()
                 except asyncio.QueueEmpty:
@@ -297,7 +305,7 @@ class TaskManager:
     async def start(self) -> None:
         self._stop_event.clear()
         settings = get_app_settings(self.db)
-        worker_count = max(1, min(3, int(settings.get("max_concurrency", 1))))
+        worker_count = max(1, min(8, int(settings.get("max_concurrency", 1))))
         self._target_concurrency = worker_count
         for _ in range(worker_count):
             w_id = self._next_worker_id
@@ -305,9 +313,15 @@ class TaskManager:
             self._workers.append(asyncio.create_task(self._worker_loop(w_id)))
         self._scheduler_task = asyncio.create_task(self._scheduler_loop())
 
+        # Cleanup old logs on startup
+        try:
+            self._cleanup_old_logs(int(settings["log_retention_days"]))
+        except Exception as exc:
+            logging.warning(f"Failed to cleanup old logs on startup: {exc}")
+
     def reconfigure_concurrency(self, count: int) -> int:
-        """Dynamically adjust target worker concurrency (1..3) without restart."""
-        target = max(1, min(3, int(count)))
+        """Dynamically adjust target worker concurrency (1..8) without restart."""
+        target = max(1, min(8, int(count)))
         self._target_concurrency = target
         self._workers = [w for w in self._workers if not w.done()]
         while len(self._workers) < target and not self._stop_event.is_set():
@@ -995,10 +1009,16 @@ class TaskManager:
                         except Exception as exc:
                             print(f"[scheduler] invalid cron for task #{row['id']}: {exc}", flush=True)
 
-                day_str = cur_minute.strftime("%Y-%m-%d")
-                if day_str != self._last_cleanup_day:
-                    self._last_cleanup_day = day_str
-                    self._cleanup_old_logs(int(settings["log_retention_days"]))
+                # Daily log cleanup at 03:00 local time
+                if cur_minute.hour == 3 and cur_minute.minute == 0:
+                    if not self._cleanup_done_today:
+                        try:
+                            self._cleanup_old_logs(int(settings["log_retention_days"]))
+                            self._cleanup_done_today = True
+                        except Exception as exc:
+                            logging.warning(f"Failed to cleanup old logs: {exc}")
+                else:
+                    self._cleanup_done_today = False
 
             next_min = (datetime.now().astimezone().replace(second=0, microsecond=0) + timedelta(minutes=1))
             sleep_sec = max(0.5, min(5.0, (next_min - datetime.now().astimezone()).total_seconds()))
