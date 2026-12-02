@@ -60,7 +60,7 @@ export async function renderSiteDetail(container, route, ctx) {
     allProfiles.find((x) => x.site === site) ||
     {};
   const ppCfg = info.postprocess_config || {};
-  const defaultSkip = overviewRes?.default_skip || "abort:7";
+  const defaultSkip = overviewRes?.default_skip || "";
   const defaultFilename = overviewRes?.default_filename || "";
   const globalProxy = overviewRes?.settings?.global_proxy || "";
 
@@ -447,21 +447,6 @@ export async function renderSiteDetail(container, route, ctx) {
       runProbe();
     }
   });
-
-  // Compact link to dedicated Twitter likes sync page (only when site === "twitter")
-  let twitterCard = null;
-  if (site === "twitter") {
-    twitterCard = infoBar({
-      tone: "info",
-      iconName: "activity",
-      title: "Twitter / X 永久红心同步已拆分至侧栏与设置页",
-      body: "可在侧栏「Twitter 同步」查看各凭据统计与导入记录，或在系统设置中管理同步令牌与账号校验。",
-      actions: [
-        el("a", { class: "fl-btn sm", href: "#twitter-sync" }, "查看统计"),
-        el("a", { class: "fl-btn sm", href: "#settings/twitter-sync" }, "同步设置", icon("chevron-right", 13)),
-      ],
-    });
-  }
 
   const siteDomainsList = healthItem.domains || SITE_DOMAINS[site] || [];
   let iconState = info.icon_config
@@ -1011,7 +996,7 @@ export async function renderSiteDetail(container, route, ctx) {
         {
           type: "button",
           class: "fl-btn danger sm",
-          onClick: async () => {
+          onClick: async (e) => {
             const label = info.name || site;
             const ok = await confirmModal({
               title: profileId ? "删除站点配置档案" : "删除站点自定义配置",
@@ -1020,6 +1005,7 @@ export async function renderSiteDetail(container, route, ctx) {
                 : `确定清空并移除站点「${site}」在全局配置文件中的独立配置段吗？`,
               okText: "删除配置",
               danger: true,
+              anchor: e.currentTarget,
             });
             if (!ok) return;
             try {
@@ -1028,7 +1014,7 @@ export async function renderSiteDetail(container, route, ctx) {
               } else {
                 await api.del(`/api/config/site/${encodeURIComponent(site)}`);
               }
-              toast(`已删除「${SITE_LABELS[site] || site} · ${label}」`);
+              toast(`已确认：已删除「${SITE_LABELS[site] || site} · ${label}」`, "ok");
               await ctx?.refreshHeader?.();
               navigate("#sites");
             } catch (err) {
@@ -1185,7 +1171,7 @@ export async function renderSiteDetail(container, route, ctx) {
       el(
         "div",
         { class: "detail-layout" },
-        el("div", { class: "detail-main" }, twitterCard, form, probeSection),
+        el("div", { class: "detail-main" }, form, probeSection),
         el("aside", { class: "detail-aside" }, siblingCard, statusCard, domainCard)
       )
     )

@@ -61,6 +61,24 @@ SENSITIVE_KEYS = {
 }
 
 
+def write_private_text(path: Path, text: str) -> None:
+    """Write UTF-8 text atomically created with restrictive 0600 permissions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    try:
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
+    with fh:
+        fh.write(text)
+
+
 def get_download_dir() -> Path:
     return Path(os.environ.get("DOWNLOAD_DIR", "/gallery-dl"))
 
@@ -486,17 +504,22 @@ def import_legacy_if_needed(
     imported_any = False
 
     if path.is_file():
-        with path.open("r", encoding="utf-8") as f:
-            raw_conf = json.load(f)
-        proxy = ""
-        if isinstance(raw_conf, dict) and isinstance(raw_conf.get("extractor"), dict):
-            proxy = str(raw_conf["extractor"].get("proxy") or "").strip()
-            raw_conf["extractor"].pop("proxy", None)
-        if proxy:
-            db.set_setting("global_proxy", proxy)
-        save_global_config(db, raw_conf, note="首次启动从 legacy gallery-dl.conf 导入")
-        imported_any = True
-    elif not db.get_setting("global_config_json"):
+        try:
+            with path.open("r", encoding="utf-8") as f:
+                raw_conf = json.load(f)
+            if not isinstance(raw_conf, dict):
+                raise ValueError("legacy root config must be a JSON object")
+            proxy = ""
+            if isinstance(raw_conf.get("extractor"), dict):
+                proxy = str(raw_conf["extractor"].get("proxy") or "").strip()
+                raw_conf["extractor"].pop("proxy", None)
+            if proxy:
+                db.set_setting("global_proxy", proxy)
+            save_global_config(db, raw_conf, note="首次启动从 legacy gallery-dl.conf 导入")
+            imported_any = True
+        except Exception as exc:
+            print(f"[config][warn] legacy 配置文件解析失败 ({path})，已跳过导入: {exc}", flush=True)
+    if not imported_any and not db.get_setting("global_config_json"):
         save_global_config(db, {}, note="初始化默认配置")
 
     if not db.get_setting("postprocess_default_sites"):

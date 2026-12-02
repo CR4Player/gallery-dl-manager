@@ -34,7 +34,7 @@ export function createDownloadOptions({
 } = {}) {
   const settings = overview?.settings || {};
   const globalProxy = settings.global_proxy || "";
-  const defaultSkip = overview?.default_skip || "abort:7";
+  const defaultSkip = overview?.default_skip || "";
   const defaultFilename = overview?.default_filename || "";
 
   const PRESET_SKIPS = new Set(["", "abort:5", "abort:7", "abort:10", "true", "false"]);
@@ -314,7 +314,7 @@ export function createDownloadOptions({
         emitChange();
       },
     },
-    el("option", { value: "", selected: state.skip_mode === "" }, `继承默认 (${defaultSkip})`),
+    el("option", { value: "", selected: state.skip_mode === "" }, defaultSkip ? `继承默认 (${defaultSkip})` : "继承默认 (内置 true)"),
     el("option", { value: "abort:5", selected: state.skip_mode === "abort:5" }, "连续 5 个已存在即中止 (abort:5)"),
     el("option", { value: "abort:7", selected: state.skip_mode === "abort:7" }, "连续 7 个已存在即中止 (abort:7)"),
     el("option", { value: "abort:10", selected: state.skip_mode === "abort:10" }, "连续 10 个已存在即中止 (abort:10)"),
@@ -333,7 +333,11 @@ export function createDownloadOptions({
   });
   const skipCustomField = field("自定义 Skip 值", skipCustomInput);
   skipCustomField.classList.toggle("hidden", !isCustomInitSkip);
-  const skipChainHint = el("span", { class: "hint chain-inline-hint" }, `留空将沿用：全局默认 (${defaultSkip})`);
+  const skipChainHint = el(
+    "span",
+    { class: "hint chain-inline-hint" },
+    defaultSkip ? `留空将沿用：全局默认 (${defaultSkip})` : "留空将沿用：gallery-dl 内置默认 (true)"
+  );
 
   // Subdir, Filename, Extra args
   const subdirInput = el("input", {

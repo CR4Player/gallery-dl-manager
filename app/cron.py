@@ -71,19 +71,53 @@ def matches(dt: datetime, spec) -> bool:
 
 
 def next_runs(expr: str, count: int = 3, now: datetime | None = None) -> list[datetime]:
-    """Compute the next `count` trigger timestamps in local timezone."""
-    spec = parse_cron(expr)
+    """Compute the next `count` trigger timestamps in local timezone using field-level jumps."""
+    if count <= 0:
+        return []
+    minutes, hours, doms, months, dows, dom_any, dow_any = parse_cron(expr)
+    sorted_h = sorted(hours)
+    sorted_m = sorted(minutes)
+
     base = now if now is not None else datetime.now().astimezone()
     cursor = base.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    end_limit = cursor + timedelta(days=366)
     results: list[datetime] = []
-    # Scan up to 366 days ahead (527040 minutes)
-    limit = 527040
-    for _ in range(limit):
-        if matches(cursor, spec):
-            results.append(cursor)
-            if len(results) >= count:
-                break
+
+    while cursor < end_limit and len(results) < count:
+        if cursor.month not in months:
+            if cursor.month == 12:
+                cursor = cursor.replace(year=cursor.year + 1, month=1, day=1, hour=0, minute=0)
+            else:
+                cursor = cursor.replace(month=cursor.month + 1, day=1, hour=0, minute=0)
+            continue
+
+        cron_dow = (cursor.weekday() + 1) % 7
+        dom_match = cursor.day in doms
+        dow_match = cron_dow in dows
+        day_ok = (dom_match or dow_match) if (not dom_any and not dow_any) else (dom_match and dow_match)
+        if not day_ok:
+            cursor = (cursor + timedelta(days=1)).replace(hour=0, minute=0)
+            continue
+
+        if cursor.hour not in hours:
+            nxt_h = next((h for h in sorted_h if h > cursor.hour), None)
+            if nxt_h is not None:
+                cursor = cursor.replace(hour=nxt_h, minute=0)
+            else:
+                cursor = (cursor + timedelta(days=1)).replace(hour=0, minute=0)
+            continue
+
+        if cursor.minute not in minutes:
+            nxt_m = next((m for m in sorted_m if m > cursor.minute), None)
+            if nxt_m is not None:
+                cursor = cursor.replace(minute=nxt_m)
+            else:
+                cursor = (cursor + timedelta(hours=1)).replace(minute=0)
+            continue
+
+        results.append(cursor)
         cursor += timedelta(minutes=1)
+
     return results
 
 

@@ -298,11 +298,12 @@ function initHeaderActions() {
         : "暂停后，新触发的定时任务将跳过执行（正在运行中的任务和手动即时下载不受影响）。",
       okText: isPaused ? "恢复调度" : "暂停调度",
       danger: !isPaused,
+      anchor: schedBtn,
     });
     if (!ok) return;
     try {
       await api.post(isPaused ? "/api/scheduler/resume" : "/api/scheduler/pause", {});
-      toast(isPaused ? "全局自动调度已恢复" : "全局自动调度已暂停");
+      toast(isPaused ? "已确认：全局自动调度已恢复" : "已确认：全局自动调度已暂停", "ok");
       await refreshHealthAndTasksBadge();
     } catch (err) {
       toast(`操作失败：${err.message}`, "danger");

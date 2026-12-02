@@ -86,13 +86,15 @@ export async function renderTasks(container, _route, ctx) {
     }
     batchBar.classList.remove("hidden");
     batchBar.className = selectedIds.size ? "fl-infobar info" : "fl-infobar";
-    const runBatch = async (action, label) => {
+    const runBatch = async (action, label, anchorEl = null) => {
+      const count = selectedIds.size;
       if (action === "delete") {
         const ok = await confirmModal({
           title: "批量删除任务",
-          message: `确定永久删除选中的 ${selectedIds.size} 个定时任务吗？`,
+          message: `确定永久删除选中的 ${count} 个定时任务吗？`,
           okText: "删除",
           danger: true,
+          anchor: anchorEl,
         });
         if (!ok) return;
       }
@@ -101,7 +103,7 @@ export async function renderTasks(container, _route, ctx) {
           action,
           task_ids: [...selectedIds],
         });
-        toast(`已对 ${selectedIds.size} 个任务执行：${label}`);
+        toast(`已确认：已对 ${count} 个任务执行${label}`, "ok");
         selectedIds.clear();
         selectMode = false;
         syncMultiSelectBtn();
@@ -119,7 +121,7 @@ export async function renderTasks(container, _route, ctx) {
       actions.push(
         el("button", { type: "button", class: "fl-btn sm", onClick: () => runBatch("enable", "批量启用") }, el("span", null, "启用选中")),
         el("button", { type: "button", class: "fl-btn sm", onClick: () => runBatch("disable", "批量暂停") }, el("span", null, "暂停选中")),
-        el("button", { type: "button", class: "fl-btn danger sm", onClick: () => runBatch("delete", "批量删除") }, icon("trash", 14), el("span", null, "删除选中"))
+        el("button", { type: "button", class: "fl-btn danger sm", onClick: (e) => runBatch("delete", "批量删除", e.currentTarget) }, icon("trash", 14), el("span", null, "删除选中"))
       );
     }
     actions.push(
@@ -303,7 +305,9 @@ export async function renderTasks(container, _route, ctx) {
         el(
           "div",
           { class: "stack sm-gap" },
-          field("或绑定 NAS /data/inputs/ 文件", inputSel),
+          field("或绑定 NAS 列表文件 (/data/inputs/)", inputSel, {
+            tooltip: "对应宿主机挂载目录 ./data/inputs/，可直接放入或覆盖 .txt 文件。",
+          }),
           field("备注", notesIn),
           el("label", { class: "switch-inline" }, enabledIn, el("span", null, "创建后立即启用自动调度"))
         )
@@ -513,20 +517,22 @@ export async function renderTasks(container, _route, ctx) {
               class: "fl-icon-btn",
               title: "立即运行",
               "aria-label": `立即运行 ${t.name}`,
-              onClick: async () => {
+              onClick: async (e) => {
                 const ok = await confirmModal({
                   title: "确认立即运行",
                   message: `确定立即运行定时任务「${t.name || `任务 #${t.id}`}」吗？`,
                   okText: "立即运行",
+                  anchor: e.currentTarget,
                 });
                 if (!ok) return;
                 try {
                   const res = await api.post(`/api/tasks/${t.id}/run`, { simulate: false });
                   if (res?.already_active) {
-                    toast(`任务已在运行或排队中 (Run #${res.run_id})`);
+                    toast(`已确认：任务已在运行或排队中 (Run #${res.run_id})`, "ok");
                   } else {
-                    toast(res?.run_id ? `已启动 Run #${res.run_id}` : "已加入队列");
+                    toast(res?.run_id ? `已确认：已启动 Run #${res.run_id}` : "已确认：已加入队列", "ok");
                   }
+                  if (res?.run_id) navigate(`#runs/${res.run_id}`);
                 } catch (err) {
                   toast(`触发失败：${err.message}`, "danger");
                 }
@@ -541,20 +547,22 @@ export async function renderTasks(container, _route, ctx) {
               class: "fl-icon-btn",
               title: "模拟试跑 (-s)",
               "aria-label": `模拟试跑 ${t.name}`,
-              onClick: async () => {
+              onClick: async (e) => {
                 const ok = await confirmModal({
                   title: "确认模拟试跑",
                   message: `确定对定时任务「${t.name || `任务 #${t.id}`}」执行模拟试跑吗？（仅解析与校验，不实际下载文件）`,
                   okText: "开始试跑",
+                  anchor: e.currentTarget,
                 });
                 if (!ok) return;
                 try {
                   const res = await api.post(`/api/tasks/${t.id}/run`, { simulate: true });
                   if (res?.already_active) {
-                    toast(`任务已在运行或排队中 (Run #${res.run_id})`);
+                    toast(`已确认：任务已在运行或排队中 (Run #${res.run_id})`, "ok");
                   } else {
-                    toast(res?.run_id ? `已启动模拟试跑 #${res.run_id}` : "已加入模拟队列");
+                    toast(res?.run_id ? `已确认：已启动模拟试跑 #${res.run_id}` : "已确认：已加入模拟队列", "ok");
                   }
+                  if (res?.run_id) navigate(`#runs/${res.run_id}`);
                 } catch (err) {
                   toast(`模拟试跑失败：${err.message}`, "danger");
                 }

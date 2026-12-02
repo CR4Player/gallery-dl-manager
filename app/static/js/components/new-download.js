@@ -304,7 +304,7 @@ function ensureBound() {
       optionsCtrl?.refreshPreview();
 
       if (fileStatus) {
-        fileStatus.textContent = `已加载本地文件 ${file.name}（${lines.length} 条有效链接，提交时一并入队，不会写入 /data/inputs/）`;
+        fileStatus.textContent = `已加载本地文件 ${file.name}（${lines.length} 条有效链接，提交时一并入队，不会写入容器 /data/inputs/）`;
         fileStatus.classList.remove("hidden");
       }
       fileClearBtn?.classList.remove("hidden");

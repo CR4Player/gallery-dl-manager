@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -25,7 +26,7 @@ from app.config_manager import (
     save_postprocess_site_configs,
     synthesize_runtime_config,
 )
-from app.db import Database
+from app.db import Database, utc_now_iso
 from app.insights import compute_effective_config, list_available_extractors
 from app.runner import TaskManager
 from app.site_profiles import ensure_site_profiles_migrated, list_site_profiles, resolve_profiles_for_run
@@ -859,6 +860,205 @@ class Phase1SiteProfilesAndSchemaTests(unittest.TestCase):
             self.assertTrue(fn4["tiers"][0]["active"])
 
         asyncio.run(_scenario())
+
+    @unittest.skipUnless(create_app is not None, "starlette not installed")
+    def test_default_skip_can_be_cleared_and_preserved(self) -> None:
+        save_global_config(self.db, {"extractor": {"skip": "abort:7"}})
+        app = create_app(self.db)
+
+        async def _scenario():
+            _, _, b0 = await asgi_request(app, "GET", "/api/config/overview")
+            self.assertEqual(json.loads(b0)["default_skip"], "abort:7")
+
+            st, _, _ = await asgi_request(app, "PUT", "/api/config/settings", body={"default_skip": ""})
+            self.assertEqual(st, 200)
+            conf = load_global_config(self.db)
+            self.assertNotIn("skip", conf.get("extractor", {}))
+
+            _, _, b1 = await asgi_request(app, "GET", "/api/config/overview")
+            self.assertEqual(json.loads(b1)["default_skip"], "")
+
+            st2, _, _ = await asgi_request(app, "PUT", "/api/config/settings", body={"default_skip": "false"})
+            self.assertEqual(st2, 200)
+            conf2 = load_global_config(self.db)
+            self.assertIs(conf2["extractor"]["skip"], False)
+
+            _, _, b2 = await asgi_request(app, "GET", "/api/config/overview")
+            self.assertEqual(json.loads(b2)["default_skip"], "false")
+
+        asyncio.run(_scenario())
+
+
+class ReviewHardeningTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.td = tempfile.TemporaryDirectory()
+        self.root = Path(self.td.name)
+        self.old_data = os.environ.get("DATA_DIR")
+        self.old_dl = os.environ.get("DOWNLOAD_DIR")
+        self.old_auth = os.environ.get("WEB_AUTH_DISABLED")
+        os.environ["DATA_DIR"] = str(self.root / "data")
+        os.environ["DOWNLOAD_DIR"] = str(self.root / "downloads")
+        os.environ["WEB_AUTH_DISABLED"] = "true"
+        (self.root / "data").mkdir(parents=True, exist_ok=True)
+        (self.root / "downloads").mkdir(parents=True, exist_ok=True)
+        self.db = Database(self.root / "data" / "app.db")
+        self.db.init_schema()
+
+    def tearDown(self) -> None:
+        for k, v in (
+            ("DATA_DIR", self.old_data),
+            ("DOWNLOAD_DIR", self.old_dl),
+            ("WEB_AUTH_DISABLED", self.old_auth),
+        ):
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.td.cleanup()
+
+    def test_runner_protects_corrupt_urls_and_discards_cancelled(self) -> None:
+        mgr = TaskManager(self.db)
+        now = utc_now_iso()
+        with self.db.session() as conn:
+            cur1 = conn.execute(
+                """
+                INSERT INTO runs (task_id, task_name, trigger_type, urls_json, simulate, status, created_at)
+                VALUES (NULL, 'corrupt-urls', 'manual', '{bad-json', 0, 'queued', ?)
+                """,
+                (now,),
+            )
+            bad_run_id = int(cur1.lastrowid)
+            cur2 = conn.execute(
+                """
+                INSERT INTO runs (task_id, task_name, trigger_type, urls_json, simulate, status, created_at)
+                VALUES (NULL, 'already-cancelled', 'manual', '["https://x.com/a"]', 0, 'cancelled', ?)
+                """,
+                (now,),
+            )
+            stale_id = int(cur2.lastrowid)
+
+        mgr.cancelled_runs.add(stale_id)
+        asyncio.run(mgr._execute_run(stale_id))
+        self.assertNotIn(stale_id, mgr.cancelled_runs)
+
+        asyncio.run(mgr._execute_run(bad_run_id))
+        with self.db.session() as conn:
+            row = conn.execute("SELECT status, error_category, error_summary FROM runs WHERE id = ?", (bad_run_id,)).fetchone()
+        self.assertEqual(row["status"], "failed")
+        self.assertEqual(row["error_category"], "internal_error")
+        self.assertTrue(bool(row["error_summary"]))
+        self.assertNotIn(bad_run_id, mgr.live_runs)
+
+    def test_runner_idle_timeout_terminates_stalled_subprocess(self) -> None:
+        mgr = TaskManager(self.db)
+        now = utc_now_iso()
+        with self.db.session() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO runs (task_id, task_name, trigger_type, urls_json, simulate, status, created_at)
+                VALUES (NULL, 'hang-test', 'manual', '["https://x.com/a"]', 0, 'queued', ?)
+                """,
+                (now,),
+            )
+            run_id = int(cur.lastrowid)
+
+        class HangingStdout:
+            async def readline(self):
+                await asyncio.sleep(5.0)
+                return b""
+
+        class HangingProc:
+            pid = 99998
+            returncode = None
+
+            def __init__(self):
+                self.stdout = HangingStdout()
+                self.killed = False
+
+            def terminate(self):
+                self.killed = True
+                self.returncode = -15
+
+            def kill(self):
+                self.killed = True
+                self.returncode = -9
+
+            async def wait(self):
+                return self.returncode if self.returncode is not None else -9
+
+        proc = HangingProc()
+
+        async def fake_exec(*_cmd, **_kwargs):
+            return proc
+
+        old_idle = os.environ.get("SUBPROCESS_IDLE_TIMEOUT")
+        os.environ["SUBPROCESS_IDLE_TIMEOUT"] = "0.15"
+        try:
+            with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+                asyncio.run(mgr._execute_run(run_id))
+        finally:
+            if old_idle is None:
+                os.environ.pop("SUBPROCESS_IDLE_TIMEOUT", None)
+            else:
+                os.environ["SUBPROCESS_IDLE_TIMEOUT"] = old_idle
+
+        self.assertTrue(proc.killed)
+        with self.db.session() as conn:
+            row = conn.execute("SELECT status, error_summary FROM runs WHERE id = ?", (run_id,)).fetchone()
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("无输出", row["error_summary"])
+
+    @unittest.skipUnless(create_app is not None, "starlette not installed")
+    def test_api_param_validation_ssrf_guard_and_client_ip(self) -> None:
+        from app.api import _client_ip
+
+        app = create_app(self.db)
+
+        async def _scenario():
+            st_runs, _, _ = await asgi_request(app, "GET", "/api/runs?limit=abc")
+            self.assertEqual(st_runs, 400)
+
+            st_cfg, _, _ = await asgi_request(app, "PUT", "/api/config/settings", body={"max_concurrency": "nan"})
+            self.assertEqual(st_cfg, 400)
+
+            st_ssrf1, _, body1 = await asgi_request(
+                app,
+                "POST",
+                "/api/config/proxy-test",
+                body={"test_url": "http://169.254.169.254/latest/meta-data/", "proxy_url": "http://192.168.0.10:7890"},
+            )
+            self.assertEqual(st_ssrf1, 400)
+            self.assertFalse(json.loads(body1)["ok"])
+
+            st_ssrf2, _, body2 = await asgi_request(
+                app,
+                "POST",
+                "/api/probe-metadata",
+                body={"url": "http://127.0.0.1:8766/health"},
+            )
+            self.assertEqual(st_ssrf2, 400)
+            self.assertFalse(json.loads(body2)["ok"])
+
+        asyncio.run(_scenario())
+
+        class DummyClient:
+            host = "198.51.100.7"
+
+        class DummyReq:
+            client = DummyClient()
+            headers = {"X-Forwarded-For": "203.0.113.99"}
+
+        old_tp = os.environ.get("TRUSTED_PROXIES")
+        try:
+            os.environ.pop("TRUSTED_PROXIES", None)
+            self.assertEqual(_client_ip(DummyReq()), "198.51.100.7")
+            os.environ["TRUSTED_PROXIES"] = "198.51.100.0/24"
+            self.assertEqual(_client_ip(DummyReq()), "203.0.113.99")
+        finally:
+            if old_tp is None:
+                os.environ.pop("TRUSTED_PROXIES", None)
+            else:
+                os.environ["TRUSTED_PROXIES"] = old_tp
 
 
 if __name__ == "__main__":

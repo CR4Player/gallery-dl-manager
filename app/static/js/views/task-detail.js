@@ -525,7 +525,7 @@ export async function renderTaskDetail(container, route, ctx) {
 
   const saveBtn = el("button", { type: "submit", class: "fl-btn accent" }, icon("save", 15), el("span", null, "保存修改"));
 
-  const runNow = async (simulate) => {
+  const runNow = async (simulate, anchorEl = null) => {
     const label = currentName || task.name || `任务 #${taskId}`;
     const ok = await confirmModal({
       title: simulate ? "确认模拟试跑" : "确认立即运行",
@@ -533,21 +533,23 @@ export async function renderTaskDetail(container, route, ctx) {
         ? `确定对定时任务「${label}」执行模拟试跑吗？（仅解析与校验，不实际下载文件）`
         : `确定立即运行定时任务「${label}」吗？`,
       okText: simulate ? "开始试跑" : "立即运行",
+      anchor: anchorEl,
     });
     if (!ok) return;
     try {
       const res = await api.post(`/api/tasks/${encodeURIComponent(taskId)}/run`, { simulate });
       if (res?.already_active) {
-        toast(`任务已在运行或排队中 (Run #${res.run_id})`);
+        toast(`已确认：任务已在运行或排队中 (Run #${res.run_id})`, "ok");
       } else {
         toast(
           simulate
             ? res?.run_id
-              ? `已启动模拟试跑 #${res.run_id}`
-              : "已加入模拟队列"
+              ? `已确认：已启动模拟试跑 #${res.run_id}`
+              : "已确认：已加入模拟队列"
             : res?.run_id
-              ? `已启动运行 #${res.run_id}`
-              : "已加入运行队列"
+              ? `已确认：已启动运行 #${res.run_id}`
+              : "已确认：已加入运行队列",
+          "ok"
         );
       }
       if (res?.run_id) navigate(`#runs/${res.run_id}`);
@@ -723,7 +725,7 @@ export async function renderTaskDetail(container, route, ctx) {
       { class: "fl-card stack" },
       cardHead("目标与输入", { iconName: "link", subtitle: "直接链接或 NAS 列表文件" }),
       field("目标 URL", urlsIn, { hint: "每行一个链接，# 开头为注释" }),
-      field("NAS 列表文件", inputSel, { tooltip: "可与上方目标 URL 同时设置，运行时通过 -i 参数合并执行。" })
+      field("NAS 列表文件", inputSel, { tooltip: "可与上方目标 URL 同时设置，运行时通过 -i 参数合并执行；对应宿主机挂载目录 ./data/inputs/。" })
     ),
     el(
       "section",
@@ -742,17 +744,18 @@ export async function renderTaskDetail(container, route, ctx) {
         {
           type: "button",
           class: "fl-btn danger sm",
-          onClick: async () => {
+          onClick: async (e) => {
             const ok = await confirmModal({
               title: "删除定时任务",
               message: `确定永久删除定时任务「${currentName || task.name}」吗？（历史运行日志将保留）`,
               okText: "删除",
               danger: true,
+              anchor: e.currentTarget,
             });
             if (!ok) return;
             try {
               await api.del(`/api/tasks/${encodeURIComponent(taskId)}`);
-              toast("已删除定时任务");
+              toast("已确认：已删除定时任务", "ok");
               await ctx?.refreshHeader?.();
               navigate("#tasks");
             } catch (err) {
@@ -823,8 +826,8 @@ export async function renderTaskDetail(container, route, ctx) {
         subtitle: subtitleTextNode,
         actions: [
           enablePill,
-          el("button", { type: "button", class: "fl-btn sm", onClick: () => runNow(true) }, icon("play", 14), el("span", null, "模拟试跑")),
-          el("button", { type: "button", class: "fl-btn accent sm", onClick: () => runNow(false) }, icon("zap", 14), el("span", null, "立即运行")),
+          el("button", { type: "button", class: "fl-btn sm", onClick: (e) => runNow(true, e.currentTarget) }, icon("play", 14), el("span", null, "模拟试跑")),
+          el("button", { type: "button", class: "fl-btn accent sm", onClick: (e) => runNow(false, e.currentTarget) }, icon("zap", 14), el("span", null, "立即运行")),
         ],
       }),
       form,

@@ -126,21 +126,275 @@ export function healthBadge(health, textOverride = "") {
   return el("span", { class: `status-pill ${meta.cls}` }, textOverride || meta.label);
 }
 
+function syncToastPopover(root) {
+  if (!root || typeof root.showPopover !== "function") return;
+  const hasToasts = root.childElementCount > 0;
+  try {
+    if (hasToasts && !root.matches(":popover-open")) {
+      root.showPopover();
+    } else if (!hasToasts && root.matches(":popover-open")) {
+      root.hidePopover();
+    }
+  } catch {
+    // Fallback gracefully if Top Layer popover promotion is unavailable
+  }
+}
+
+function announceToast(message) {
+  if (typeof document.ariaNotify === "function") {
+    try {
+      document.ariaNotify(String(message || ""));
+      return;
+    } catch {
+      // Fallback to live region below
+    }
+  }
+  const live = document.getElementById("toast-sr-live");
+  if (!live) return;
+  live.textContent = "";
+  requestAnimationFrame(() => {
+    live.textContent = String(message || "");
+  });
+}
+
 export function toast(message, variant = "info", duration = 3400) {
   const root = document.getElementById("toast-root") || document.getElementById("toast-region");
   if (!root) return;
   const isDanger = variant === "danger" || variant === "err";
-  const node = el("div", { class: `fl-toast${isDanger ? " danger" : ""}`, role: "status" }, message);
-  root.appendChild(node);
-  setTimeout(() => {
+  const isOk = variant === "ok" || variant === "success";
+  const toneClass = isDanger ? " danger" : isOk ? " ok" : "";
+
+  let timer = null;
+  let remaining = duration;
+  let startedAt = 0;
+
+  const dismiss = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (node.dataset.closing === "1") return;
+    node.dataset.closing = "1";
     node.style.opacity = "0";
     node.style.transform = "translateY(6px)";
     node.style.transition = "opacity 160ms ease, transform 160ms ease";
-    setTimeout(() => node.remove(), 180);
-  }, duration);
+    setTimeout(() => {
+      node.remove();
+      syncToastPopover(root);
+    }, 180);
+  };
+
+  const pauseTimer = () => {
+    if (!timer) return;
+    clearTimeout(timer);
+    timer = null;
+    remaining = Math.max(400, remaining - (Date.now() - startedAt));
+  };
+
+  const startTimer = () => {
+    if (timer || remaining <= 0) return;
+    startedAt = Date.now();
+    timer = setTimeout(() => {
+      if (node.matches(":hover") || node.contains(document.activeElement)) return;
+      dismiss();
+    }, remaining);
+  };
+
+  const closeBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "fl-toast-close",
+      "aria-label": "关闭通知",
+      onClick: dismiss,
+    },
+    "×"
+  );
+
+  const node = el(
+    "div",
+    {
+      class: `fl-toast${toneClass}`,
+      role: isDanger ? "alert" : "status",
+      onMouseenter: pauseTimer,
+      onMouseleave: startTimer,
+      onFocusin: pauseTimer,
+      onFocusout: () => {
+        requestAnimationFrame(() => {
+          if (!node.contains(document.activeElement)) startTimer();
+        });
+      },
+    },
+    el("span", { class: "fl-toast-text" }, message),
+    closeBtn
+  );
+
+  root.appendChild(node);
+  syncToastPopover(root);
+  announceToast(message);
+  startTimer();
 }
 
-export function confirmModal({ title = "确认操作", message = "确定继续吗？", okText = "确定", danger = false } = {}) {
+let activeConfirmCleanup = null;
+let pendingAnchorRestore = null;
+
+function flushPendingAnchorRestore() {
+  if (!pendingAnchorRestore) return;
+  const fn = pendingAnchorRestore;
+  pendingAnchorRestore = null;
+  fn();
+}
+
+function positionConfirmPopoverFallback(popEl, triggerEl) {
+  if (!popEl || !triggerEl) return;
+  popEl.style.position = "";
+  popEl.style.insetBlockStart = "";
+  popEl.style.insetBlockEnd = "";
+  popEl.style.insetInlineStart = "";
+  popEl.style.insetInlineEnd = "";
+  popEl.style.margin = "";
+
+  const supportsAnchor =
+    typeof CSS !== "undefined" &&
+    typeof CSS.supports === "function" &&
+    CSS.supports("position-area", "block-end") &&
+    CSS.supports("anchor-name", "--a");
+
+  requestAnimationFrame(() => {
+    const pr = popEl.getBoundingClientRect();
+    const tr = triggerEl.getBoundingClientRect();
+    const clipped =
+      pr.right > window.innerWidth - 8 ||
+      pr.left < 8 ||
+      pr.bottom > window.innerHeight - 8 ||
+      pr.top < 8;
+    const unanchoredTopLeft = pr.left <= 24 && tr.left > 160;
+    if (!supportsAnchor || clipped || unanchoredTopLeft) {
+      const gap = 8;
+      const spaceBelow = window.innerHeight - tr.bottom - gap - 8;
+      const spaceAbove = tr.top - gap - 8;
+      const placeAbove = spaceBelow < pr.height && spaceAbove > spaceBelow;
+      const top = placeAbove
+        ? Math.max(8, tr.top - gap - pr.height)
+        : Math.min(tr.bottom + gap, Math.max(8, window.innerHeight - pr.height - 8));
+      const preferRightAlign = tr.right >= pr.width + 8;
+      const left = preferRightAlign
+        ? Math.max(8, Math.min(tr.right - pr.width, window.innerWidth - pr.width - 8))
+        : Math.max(8, Math.min(tr.left, window.innerWidth - pr.width - 8));
+
+      popEl.style.position = "fixed";
+      popEl.style.margin = "0";
+      popEl.style.insetBlockStart = `${Math.round(top)}px`;
+      popEl.style.insetInlineStart = `${Math.round(left)}px`;
+      popEl.style.insetInlineEnd = "auto";
+      popEl.style.insetBlockEnd = "auto";
+    }
+  });
+}
+
+export function confirmModal({
+  title = "确认操作",
+  message = "确定继续吗？",
+  okText = "确定",
+  cancelText = "取消",
+  danger = false,
+  anchor = null,
+} = {}) {
+  const candidateAnchor =
+    anchor instanceof HTMLElement && anchor.isConnected
+      ? anchor
+      : document.activeElement instanceof HTMLElement &&
+          document.activeElement.matches("button, a, [role='button'], [role='switch']") &&
+          document.activeElement.isConnected
+        ? document.activeElement
+        : null;
+
+  const pop = document.getElementById("confirm-popover");
+  if (candidateAnchor && pop && typeof pop.showPopover === "function") {
+    if (activeConfirmCleanup) {
+      activeConfirmCleanup(false);
+    }
+    flushPendingAnchorRestore();
+
+    const titleEl = document.getElementById("confirm-popover-title");
+    const msgEl = document.getElementById("confirm-popover-message");
+    const okBtn = document.getElementById("confirm-popover-ok");
+    const cancelBtn = document.getElementById("confirm-popover-cancel");
+
+    titleEl.textContent = title;
+    msgEl.textContent = message;
+    okBtn.textContent = okText;
+    okBtn.className = danger ? "fl-btn danger sm" : "fl-btn accent sm";
+    cancelBtn.textContent = cancelText;
+    pop.classList.toggle("is-danger", Boolean(danger));
+
+    const prevAnchorName = candidateAnchor.style.anchorName || "";
+    candidateAnchor.style.anchorName = "--gdl-confirm-anchor";
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (accepted) => {
+        if (settled) return;
+        settled = true;
+        activeConfirmCleanup = null;
+        pop.removeEventListener("toggle", onToggle);
+        okBtn.removeEventListener("click", onOk);
+        cancelBtn.removeEventListener("click", onCancel);
+        try {
+          if (pop.matches(":popover-open")) {
+            pop.hidePopover();
+          }
+        } catch {
+          // Ignore if already closed
+        }
+        // Delay clearing anchorName until the 140ms exit fade-out finishes so the popover stays tethered.
+        let restored = false;
+        const restoreAnchor = () => {
+          if (restored) return;
+          restored = true;
+          clearTimeout(restoreTimer);
+          if (candidateAnchor.isConnected && candidateAnchor.style.anchorName === "--gdl-confirm-anchor") {
+            candidateAnchor.style.anchorName = prevAnchorName;
+          }
+        };
+        const restoreTimer = setTimeout(() => {
+          if (pendingAnchorRestore === restoreAnchor) pendingAnchorRestore = null;
+          restoreAnchor();
+        }, 200);
+        pendingAnchorRestore = restoreAnchor;
+        if (!accepted && candidateAnchor.isConnected) {
+          try {
+            candidateAnchor.focus({ preventScroll: true });
+          } catch {
+            // Ignore focus error
+          }
+        }
+        resolve(accepted);
+      };
+
+      const onOk = () => finish(true);
+      const onCancel = () => finish(false);
+      const onToggle = (e) => {
+        if (e.newState === "closed") {
+          finish(false);
+        }
+      };
+
+      activeConfirmCleanup = finish;
+      okBtn.addEventListener("click", onOk);
+      cancelBtn.addEventListener("click", onCancel);
+      pop.addEventListener("toggle", onToggle);
+
+      try {
+        pop.showPopover();
+        positionConfirmPopoverFallback(pop, candidateAnchor);
+        requestAnimationFrame(() => cancelBtn.focus({ preventScroll: true }));
+      } catch {
+        finish(false);
+      }
+    });
+  }
+
   const dlg = document.getElementById("confirm-dialog");
   const titleEl = document.getElementById("confirm-dialog-title");
   const msgEl = document.getElementById("confirm-dialog-message");

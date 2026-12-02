@@ -46,13 +46,6 @@ export async function renderTwitterSyncStats(container) {
       cardHead("同步数据总览", {
         iconName: "activity",
         subtitle: "多凭据聚合统计",
-        actions: [
-          el(
-            "span",
-            { class: `status-pill ${data.token ? "ok" : "neutral"}` },
-            data.token ? "同步服务就绪" : "待初始化"
-          ),
-        ],
       }),
       el(
         "div",
@@ -146,13 +139,6 @@ export async function renderTwitterSyncStats(container) {
         iconName: "key",
         subtitle: "凭据级紫心过滤与账号校验",
         tooltip: "油猴脚本支持按凭据勾选紫心展示范围，并在浏览器点赞前严格校验当前登录 X 账号是否属于服务器已有凭据。",
-        actions: [
-          el(
-            "span",
-            { class: `status-pill ${data.token ? "ok" : "neutral"}` },
-            data.token ? "服务已就绪" : "待生成"
-          ),
-        ],
       }),
       el(
         "div",
@@ -185,19 +171,23 @@ export async function renderTwitterSyncStats(container) {
             {
               type: "button",
               class: "fl-btn sm danger",
-              onClick: async () => {
+              onClick: async (e) => {
                 const ok = await confirmModal({
                   title: "重置 Twitter Sync Token",
                   message: "重置后，已在浏览器油猴脚本中填写的旧 Token 将立即失效，需要在脚本设置中重新粘贴新 Token。确认继续吗？",
                   okText: "确认重置",
                   danger: true,
+                  anchor: e.currentTarget,
                 });
                 if (!ok) return;
                 try {
                   const res = await api.post("/api/twitter-sync/token/rotate", {});
                   if (res?.token) {
                     tokenDisplay.textContent = res.token;
-                    copyText(res.token, "已重置并复制新 Sync Token");
+                    const copied = await copyText(res.token, "已确认：已重置并复制新 Sync Token");
+                    if (!copied) toast("已确认：Sync Token 已重置", "ok");
+                  } else {
+                    toast("已确认：Sync Token 已重置", "ok");
                   }
                 } catch (err) {
                   toast(`重置 Token 失败：${err.message}`, "danger");

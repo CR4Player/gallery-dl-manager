@@ -5,11 +5,16 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import ipaddress
 import json
 import mimetypes
+import os
 import re
+import socket
 import sqlite3
+import urllib.parse
 import urllib.request
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -55,6 +60,7 @@ from app.config_manager import (
     validate_archive_name,
     validate_input_filename,
     validate_safe_subdir,
+    write_private_text,
 )
 from app.db import Database, get_data_dir, utc_now_iso
 from app.runner import DEFAULT_LOG_TAIL_LINES, MAX_LOG_TAIL_LINES, TaskManager, tail_log_lines
@@ -96,11 +102,102 @@ def _count_archive_entries() -> int:
             conn.close()
 
 
+_BLOCKED_OUTBOUND_HOSTS = {
+    "localhost",
+    "localhost.localdomain",
+    "host.docker.internal",
+    "metadata.google.internal",
+}
+
+
+def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return bool(
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_reserved
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+    )
+
+
+def validate_outbound_url(url: str, *, allow_dns_failure: bool = False) -> str:
+    """Validate that an outbound target URL uses HTTP(S) and resolves only to public IPs."""
+    cleaned = str(url or "").strip()
+    if not cleaned or cleaned.startswith("-"):
+        raise ValueError("请先提供一条有效的 HTTP/HTTPS URL")
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("仅支持 http:// 或 https:// 协议目标 URL")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("目标 URL 缺少有效主机名")
+    if host in _BLOCKED_OUTBOUND_HOSTS or host.endswith(".local") or host.endswith(".internal"):
+        raise ValueError("禁止直接探测本机或容器内部主机名")
+
+    try:
+        ip_literal = ipaddress.ip_address(host)
+    except ValueError:
+        ip_literal = None
+
+    if ip_literal is not None:
+        if _is_blocked_ip(ip_literal):
+            raise ValueError("禁止访问内网、回环或保留 IP 地址")
+        return cleaned
+
+    port = parsed.port or (443 if scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        if allow_dns_failure:
+            return cleaned
+        raise ValueError(f"目标域名无法解析: {exc}") from exc
+
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            continue
+        if _is_blocked_ip(resolved_ip):
+            raise ValueError("目标域名解析到了内网或受限 IP 地址")
+    return cleaned
+
+
+def _peer_is_trusted_proxy(peer_ip: str) -> bool:
+    raw = os.environ.get("TRUSTED_PROXIES", "").strip()
+    if not raw or not peer_ip:
+        return False
+    try:
+        peer_addr = ipaddress.ip_address(peer_ip.split("%", 1)[0])
+    except ValueError:
+        return False
+    for token in raw.split(","):
+        item = token.strip()
+        if not item:
+            continue
+        try:
+            if "/" in item:
+                if peer_addr in ipaddress.ip_network(item, strict=False):
+                    return True
+            elif peer_addr == ipaddress.ip_address(item):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def _client_ip(request: Request) -> str:
-    xff = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-    if xff:
-        return xff
-    return request.client.host if request.client else "unknown"
+    peer = request.client.host if request.client else "unknown"
+    if _peer_is_trusted_proxy(peer):
+        xff = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        if xff:
+            return xff
+    return peer
 
 
 def _require_csrf(request: Request) -> Response | None:
@@ -878,8 +975,11 @@ def create_app(db: Database | None = None) -> Starlette:
         status_filter = request.query_params.get("status", "").strip()
         task_id_raw = request.query_params.get("task_id", "").strip()
         before_id_raw = request.query_params.get("before_id", "").strip()
-        limit = max(1, min(200, int(request.query_params.get("limit", "50"))))
-        offset = max(0, int(request.query_params.get("offset", "0")))
+        try:
+            limit = max(1, min(200, int(request.query_params.get("limit", "50"))))
+            offset = max(0, int(request.query_params.get("offset", "0")))
+        except (TypeError, ValueError):
+            return JSONResponse({"error": "limit 或 offset 参数格式无效"}, status_code=400)
 
         clauses = []
         params: list[Any] = []
@@ -938,16 +1038,53 @@ def create_app(db: Database | None = None) -> Starlette:
             return err
         run_id = int(request.path_params["run_id"])
         download = request.query_params.get("download") == "1"
+        tail_raw = request.query_params.get("tail", "").strip()
+        tail_count: int | None = None
+        if tail_raw:
+            try:
+                tail_count = max(1, min(MAX_LOG_TAIL_LINES, int(tail_raw)))
+            except (TypeError, ValueError):
+                return JSONResponse({"error": "tail 参数格式无效"}, status_code=400)
         with database.session() as conn:
             row = conn.execute("SELECT log_file FROM runs WHERE id = ?", (run_id,)).fetchone()
         if not row:
             return JSONResponse({"error": "运行记录不存在"}, status_code=404)
         lp = Path(row["log_file"]) if row["log_file"] else None
-        text = lp.read_text(encoding="utf-8", errors="replace") if (lp and lp.is_file()) else ""
-        headers = {}
         if download:
-            headers["Content-Disposition"] = f'attachment; filename="gallery-dl-run-{run_id}.log"'
-        return PlainTextResponse(text, headers=headers)
+            if lp and lp.is_file():
+                return FileResponse(
+                    lp,
+                    media_type="text/plain; charset=utf-8",
+                    filename=f"gallery-dl-run-{run_id}.log",
+                )
+            return PlainTextResponse(
+                "",
+                headers={"Content-Disposition": f'attachment; filename="gallery-dl-run-{run_id}.log"'},
+            )
+        if not lp or not lp.is_file():
+            return PlainTextResponse("")
+        if tail_count is not None:
+            lines, _ = await asyncio.to_thread(tail_log_lines, lp, max_lines=tail_count)
+            return PlainTextResponse("\n".join(lines) + ("\n" if lines else ""))
+
+        max_preview_bytes = 4 * 1024 * 1024
+
+        def _read_bounded() -> str:
+            size = lp.stat().st_size
+            with lp.open("rb") as f:
+                if size > max_preview_bytes:
+                    f.seek(size - max_preview_bytes)
+                    raw = f.read()
+                    nl = raw.find(b"\n")
+                    if nl != -1:
+                        raw = raw[nl + 1 :]
+                    return (
+                        f"[提示] 日志体积 {size} 字节，界面预览仅展示末尾约 4 MB；点击右上角「下载」获取完整日志。\n"
+                        + raw.decode("utf-8", errors="replace")
+                    )
+                return f.read().decode("utf-8", errors="replace")
+
+        return PlainTextResponse(await asyncio.to_thread(_read_bounded))
 
     async def api_runs_stream(request: Request) -> Response:
         if not _is_authenticated(request):
@@ -1085,6 +1222,15 @@ def create_app(db: Database | None = None) -> Starlette:
             ).fetchall()
         downloader = conf.get("downloader", {}) if isinstance(conf.get("downloader"), dict) else {}
         extractor = conf.get("extractor", {}) if isinstance(conf.get("extractor"), dict) else {}
+        raw_skip = extractor.get("skip")
+        if raw_skip is True:
+            default_skip = "true"
+        elif raw_skip is False:
+            default_skip = "false"
+        elif raw_skip is None:
+            default_skip = ""
+        else:
+            default_skip = str(raw_skip).strip()
         return JSONResponse(
             {
                 "settings": settings,
@@ -1093,7 +1239,7 @@ def create_app(db: Database | None = None) -> Starlette:
                     "timeout": downloader.get("timeout", 30.0),
                     "mtime": downloader.get("mtime", False),
                 },
-                "default_skip": extractor.get("skip", "abort:7"),
+                "default_skip": default_skip,
                 "default_filename": extractor.get("filename", ""),
                 "sites": sites,
                 "snapshots": [dict(s) for s in snaps],
@@ -1105,8 +1251,13 @@ def create_app(db: Database | None = None) -> Starlette:
             return err
         body = await request.json()
         global_proxy = str(body.get("global_proxy", "")).strip()
-        max_concurrency = max(1, min(3, int(body.get("max_concurrency", 1))))
-        log_retention_days = max(1, min(365, int(body.get("log_retention_days", 30))))
+        try:
+            max_concurrency = max(1, min(3, int(body.get("max_concurrency", 1))))
+            log_retention_days = max(1, min(365, int(body.get("log_retention_days", 30))))
+            retries_val = max(0, min(20, int(body["retries"]))) if "retries" in body else None
+            timeout_val = max(5.0, min(300.0, float(body["timeout"]))) if "timeout" in body else None
+        except (TypeError, ValueError):
+            return JSONResponse({"error": "数值参数格式无效"}, status_code=400)
         pp_sites = body.get("postprocess_default_sites", ["twitter"])
         if not isinstance(pp_sites, list):
             pp_sites = ["twitter"]
@@ -1137,7 +1288,13 @@ def create_app(db: Database | None = None) -> Starlette:
         if "default_skip" in body:
             raw_skip = str(body.get("default_skip", "")).strip()
             if raw_skip:
-                extractor["skip"] = raw_skip
+                low = raw_skip.lower()
+                if low == "true":
+                    extractor["skip"] = True
+                elif low == "false":
+                    extractor["skip"] = False
+                else:
+                    extractor["skip"] = raw_skip
             else:
                 extractor.pop("skip", None)
         if "default_filename" in body:
@@ -1147,10 +1304,10 @@ def create_app(db: Database | None = None) -> Starlette:
             else:
                 extractor.pop("filename", None)
         downloader = conf.setdefault("downloader", {})
-        if "retries" in body:
-            downloader["retries"] = max(0, min(20, int(body["retries"])))
-        if "timeout" in body:
-            downloader["timeout"] = max(5.0, min(300.0, float(body["timeout"])))
+        if retries_val is not None:
+            downloader["retries"] = retries_val
+        if timeout_val is not None:
+            downloader["timeout"] = timeout_val
         save_global_config(database, conf, note="更新全局下载与后处理设置")
         manager.emit_global({"type": "config_changed"})
         return JSONResponse({"ok": True})
@@ -1160,7 +1317,11 @@ def create_app(db: Database | None = None) -> Starlette:
             return err
         body = await request.json()
         proxy_url = str(body.get("proxy_url", "")).strip()
-        test_url = str(body.get("test_url", "https://api.github.com/zen")).strip() or "https://api.github.com/zen"
+        raw_test_url = str(body.get("test_url", "https://api.github.com/zen")).strip() or "https://api.github.com/zen"
+        try:
+            test_url = await asyncio.to_thread(validate_outbound_url, raw_test_url, allow_dns_failure=bool(proxy_url))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "detail": str(exc)}, status_code=400)
         handlers = []
         if proxy_url:
             handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
@@ -1830,9 +1991,7 @@ def create_app(db: Database | None = None) -> Starlette:
         if err := _guard_api(request):
             return err
         body = await request.json()
-        url = str(body.get("url", "")).strip()
-        if not url or url.startswith("-"):
-            return JSONResponse({"ok": False, "error": "请先提供一条有效的 HTTP/HTTPS URL"}, status_code=400)
+        raw_url = str(body.get("url", "")).strip()
         proxy_mode = str(body.get("proxy_mode", "inherit")).strip() or "inherit"
         proxy_url = str(body.get("proxy_url", "")).strip()
         profile_id_raw = body.get("profile_id")
@@ -1843,6 +2002,16 @@ def create_app(db: Database | None = None) -> Starlette:
                 probe_profiles = {prof["site"]: prof}
 
         settings = get_app_settings(database)
+        eff_proxy = (
+            ""
+            if proxy_mode == "direct"
+            else (proxy_url if proxy_mode == "custom" else settings["global_proxy"])
+        )
+        try:
+            url = await asyncio.to_thread(validate_outbound_url, raw_url, allow_dns_failure=bool(eff_proxy))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
         base_conf = load_global_config(database)
         runtime_conf = synthesize_runtime_config(
             base_conf,
@@ -1853,8 +2022,8 @@ def create_app(db: Database | None = None) -> Starlette:
             site_profiles=probe_profiles,
         )
         secret_values = extract_secret_values(runtime_conf, extra_secrets=[proxy_url, settings["global_proxy"]])
-        tmp_conf_path = get_data_dir() / f".probe-conf-{id(request)}.json"
-        tmp_conf_path.write_text(json.dumps(runtime_conf, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_conf_path = get_data_dir() / f".probe-conf-{uuid.uuid4().hex[:12]}.json"
+        write_private_text(tmp_conf_path, json.dumps(runtime_conf, ensure_ascii=False, indent=2))
 
         try:
             proc = await asyncio.create_subprocess_exec(

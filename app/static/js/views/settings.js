@@ -147,7 +147,11 @@ async function renderGeneralTab(root, ctx, isStale = () => false) {
     value: settings.global_proxy || "",
     placeholder: "http://host.docker.internal:7890",
   });
-  const skipIn = el("input", { type: "text", value: overview?.default_skip || "abort:7", placeholder: "abort:7" });
+  const skipIn = el("input", {
+    type: "text",
+    value: overview?.default_skip ?? "",
+    placeholder: "留空按内置默认 true 处理（推荐如 abort:7）",
+  });
   const filenameIn = el("input", {
     type: "text",
     value: overview?.default_filename || "",
@@ -531,9 +535,18 @@ async function renderNotificationsTab(root, isStale = () => false) {
         type: "button",
         class: "fl-btn danger subtle sm",
         "aria-label": `删除 ${ch.name}`,
-        onClick: () => {
+        onClick: async (e) => {
+          const ok = await confirmModal({
+            title: "移除通知渠道",
+            message: `确定移除通知渠道「${ch.name || provider.label}」吗？（点击保存后正式生效）`,
+            okText: "移除",
+            danger: true,
+            anchor: e.currentTarget,
+          });
+          if (!ok) return;
           channels = channels.filter((item) => item.id !== ch.id);
           renderChannelsList();
+          toast(`已确认：已移除通知渠道「${ch.name || provider.label}」，保存后生效`, "ok");
         },
       },
       icon("trash", 14),
@@ -647,40 +660,68 @@ async function renderNotificationsTab(root, isStale = () => false) {
       ),
       el(
         "div",
-        { class: "form-grid-3" },
-        field("同类型告警冷却（分钟）", cooldownIn, {
-          tooltip: "同一任务发生同类错误时，在该时间窗口内不重复推送告警；填 0 表示每次都推送。",
-        }),
+        { class: "alert-rules-list" },
         el(
           "div",
-          { class: "field", style: { justifyContent: "flex-end" } },
-          el("label", { class: "switch-inline" }, recoverySwitch, el("span", null, "故障恢复时推送"))
+          { class: "alert-rule-row" },
+          el(
+            "div",
+            { class: "alert-rule-meta" },
+            el(
+              "span",
+              { class: "alert-rule-label" },
+              "同类型告警冷却（分钟）",
+              helpTip("同一任务发生同类错误时，在该时间窗口内不重复推送告警；填 0 表示每次都推送。")
+            ),
+            el("span", { class: "hint" }, "防止连续报错时消息轰炸")
+          ),
+          el("div", { class: "alert-rule-control alert-cooldown-input" }, cooldownIn)
         ),
         el(
           "div",
-          { class: "field", style: { justifyContent: "flex-end" } },
-          el("label", { class: "switch-inline" }, proxySwitch, el("span", null, "推送请求走全局代理"))
-        )
-      ),
-      el(
-        "div",
-        { class: "row-actions", style: { gap: "16px", paddingTop: "4px" } },
-        el("span", { class: "muted xs" }, "触发事件："),
-        ...["auth_error", "failed", "partial"].map((evKey) =>
+          { class: "alert-rule-row" },
           el(
-            "label",
-            { class: "switch-inline xs" },
-            el("input", {
-              type: "checkbox",
-              role: "switch",
-              switch: true,
-              checked: notifyOnSet.has(evKey),
-              onChange: (e) => {
-                if (e.target.checked) notifyOnSet.add(evKey);
-                else notifyOnSet.delete(evKey);
-              },
-            }),
-            el("span", null, evKey === "auth_error" ? "认证 / Cookie 失效" : evKey === "failed" ? "任务失败" : "部分失败")
+            "div",
+            { class: "alert-rule-meta" },
+            el("span", { class: "alert-rule-label" }, "推送行为"),
+            el("span", { class: "hint" }, "故障恢复通知与请求网络链路")
+          ),
+          el(
+            "div",
+            { class: "alert-rule-toggles" },
+            el("label", { class: "switch-inline" }, recoverySwitch, el("span", null, "故障恢复时推送")),
+            el("label", { class: "switch-inline" }, proxySwitch, el("span", null, "推送请求走全局代理"))
+          )
+        ),
+        el(
+          "div",
+          { class: "alert-rule-row" },
+          el(
+            "div",
+            { class: "alert-rule-meta" },
+            el("span", { class: "alert-rule-label" }, "触发事件"),
+            el("span", { class: "hint" }, "勾选需要触发告警推送的运行状态")
+          ),
+          el(
+            "div",
+            { class: "alert-rule-toggles" },
+            ...["auth_error", "failed", "partial"].map((evKey) =>
+              el(
+                "label",
+                { class: "switch-inline" },
+                el("input", {
+                  type: "checkbox",
+                  role: "switch",
+                  switch: true,
+                  checked: notifyOnSet.has(evKey),
+                  onChange: (e) => {
+                    if (e.target.checked) notifyOnSet.add(evKey);
+                    else notifyOnSet.delete(evKey);
+                  },
+                }),
+                el("span", null, evKey === "auth_error" ? "认证 / Cookie 失效" : evKey === "failed" ? "任务失败" : "部分失败")
+              )
+            )
           )
         )
       )
@@ -750,7 +791,9 @@ async function renderCookiesTab(root, isStale = () => false) {
   const renderFiles = (items) => {
     listEl.innerHTML = "";
     if (!items.length) {
-      listEl.appendChild(emptyState("/data/inputs/ 目录下暂无 .txt 链接列表", "folder", "暂无列表文件"));
+      listEl.appendChild(
+        emptyState("容器 /data/inputs/（对应宿主机 ./data/inputs/）下暂无 .txt 链接列表", "folder", "暂无列表文件")
+      );
       return;
     }
     for (const f of items) {
@@ -765,19 +808,26 @@ async function renderCookiesTab(root, isStale = () => false) {
             icon("file-text", 15),
             el("strong", { class: "sm truncate" }, name),
             f.url_count !== undefined ? el("span", { class: "muted xs nowrap" }, `${f.url_count} 条链接`) : null,
-            f.size ? el("span", { class: "muted xs nowrap" }, fmtBytes(f.size)) : null
+            f.size ? el("span", { class: "muted xs nowrap" }, fmtBytes(f.size)) : null,
+            f.updated_at ? el("span", { class: "muted xs nowrap" }, fmtTimeShort(f.updated_at)) : null
           ),
           el(
             "button",
             {
               type: "button",
               class: "fl-btn danger xs",
-              onClick: async () => {
-                const ok = await confirmModal({ title: "删除输入文件", message: `确定删除 ${name} 吗？`, okText: "删除", danger: true });
+              onClick: async (e) => {
+                const ok = await confirmModal({
+                  title: "删除输入文件",
+                  message: `确定删除 ${name} 吗？`,
+                  okText: "删除",
+                  danger: true,
+                  anchor: e.currentTarget,
+                });
                 if (!ok) return;
                 try {
                   await api.del(`/api/inputs/${encodeURIComponent(name)}`);
-                  toast(`已删除 ${name}`);
+                  toast(`已确认：已删除 ${name}`, "ok");
                   await renderCookiesTab(root, isStale);
                 } catch (err) {
                   toast(`删除失败：${err.message}`, "danger");
@@ -793,6 +843,29 @@ async function renderCookiesTab(root, isStale = () => false) {
   };
   renderFiles(files);
 
+  const refreshBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "fl-btn sm",
+      onClick: async () => {
+        refreshBtn.disabled = true;
+        try {
+          const next = await api.get("/api/inputs");
+          if (isStale()) return;
+          renderFiles(Array.isArray(next?.files) ? next.files : []);
+          toast("已刷新列表目录");
+        } catch (err) {
+          toast(`刷新失败：${err.message}`, "danger");
+        } finally {
+          refreshBtn.disabled = false;
+        }
+      },
+    },
+    icon("refresh", 14),
+    "刷新列表"
+  );
+
   const uploadBtn = el(
     "button",
     {
@@ -807,7 +880,7 @@ async function renderCookiesTab(root, isStale = () => false) {
         try {
           const content = await f.text();
           await api.post("/api/inputs/upload", { filename: f.name, content });
-          toast(`已上传 ${f.name} 到 /data/inputs/`);
+          toast(`已上传 ${f.name} 到 /data/inputs/（./data/inputs/）`, "ok");
           await renderCookiesTab(root, isStale);
         } catch (err) {
           toast(`上传失败：${err.message}`, "danger");
@@ -815,7 +888,7 @@ async function renderCookiesTab(root, isStale = () => false) {
       },
     },
     icon("upload", 14),
-    "上传到 NAS 列表"
+    "上传到列表目录"
   );
 
   root.replaceChildren(
@@ -827,8 +900,9 @@ async function renderCookiesTab(root, isStale = () => false) {
         { class: "fl-card stack sm-gap" },
         cardHead("NAS 批量链接文件", {
           iconName: "folder",
-          subtitle: "管理 /data/inputs/*.txt 列表文件",
-          tooltip: "上传的 .txt 文件可在定时任务或即时下载中以 -i 方式引用。",
+          subtitle: "容器路径 /data/inputs/*.txt（对应宿主机 ./data/inputs/，可直接覆盖文件后刷新）",
+          tooltip: "在 NAS ./data/inputs/ 放入或覆盖 .txt 文件后点击右侧刷新即可识别，并在定时任务或即时下载中以 -i 方式引用。",
+          actions: [refreshBtn],
         }),
         el("div", { class: "file-picker-row" }, filePicker, uploadBtn),
         listEl

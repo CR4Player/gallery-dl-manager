@@ -181,12 +181,18 @@ export async function renderActivity(container, _route, ctx) {
               {
                 type: "button",
                 class: "fl-btn danger xs",
-                onClick: async () => {
-                  const ok = await confirmModal({ title: "中止运行", message: `确定中止 Run #${r.id} 吗？`, okText: "中止", danger: true });
+                onClick: async (e) => {
+                  const ok = await confirmModal({
+                    title: "中止运行",
+                    message: `确定中止 Run #${r.id} 吗？`,
+                    okText: "中止",
+                    danger: true,
+                    anchor: e.currentTarget,
+                  });
                   if (!ok) return;
                   try {
                     await api.post(`/api/runs/${r.id}/cancel`, {});
-                    toast(`已请求中止 Run #${r.id}`);
+                    toast(`已确认：已请求中止 Run #${r.id}`, "ok");
                     loadAndRender();
                   } catch (err) {
                     toast(`中止失败：${err.message}`, "danger");
@@ -234,21 +240,26 @@ export async function renderActivity(container, _route, ctx) {
               {
                 type: "button",
                 class: "fl-btn sm",
-                onClick: async () => {
+                onClick: async (e) => {
                   const ok = await confirmModal({
                     title: "确认立即运行",
                     message: `确定立即运行定时任务「${t.name || `任务 #${t.id}`}」吗？`,
                     okText: "立即运行",
+                    anchor: e.currentTarget,
                   });
                   if (!ok) return;
                   try {
                     const res = await api.post(`/api/tasks/${t.id}/run`, { simulate: false });
                     if (res?.already_active) {
-                      toast(`任务已在运行或排队中 (Run #${res.run_id})`);
+                      toast(`已确认：任务已在运行或排队中 (Run #${res.run_id})`, "ok");
                     } else {
-                      toast(res?.run_id ? `已触发运行 #${res.run_id}` : "已加入队列");
+                      toast(res?.run_id ? `已确认：已触发运行 Run #${res.run_id}` : "已确认：已加入运行队列", "ok");
                     }
-                    loadAndRender();
+                    if (res?.run_id) {
+                      navigate(`#runs/${res.run_id}`);
+                    } else {
+                      loadAndRender();
+                    }
                   } catch (err) {
                     toast(`触发失败：${err.message}`, "danger");
                   }

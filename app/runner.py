@@ -9,6 +9,7 @@ import re
 import shlex
 import signal
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ from app.config_manager import (
     synthesize_runtime_config,
     validate_archive_name,
     validate_input_filename,
+    write_private_text,
 )
 from app.db import Database, get_data_dir, utc_now_iso
 from app.insights import match_sites
@@ -42,6 +44,63 @@ from app.site_profiles import (
 
 DEFAULT_LOG_TAIL_LINES = 300
 MAX_LOG_TAIL_LINES = 2000
+
+
+def _subprocess_idle_timeout() -> float:
+    raw = os.environ.get("SUBPROCESS_IDLE_TIMEOUT", "600")
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 600.0
+
+
+def _subprocess_max_duration() -> float:
+    raw = os.environ.get("SUBPROCESS_MAX_DURATION", "21600")
+    try:
+        return max(1.0, float(raw))
+    except ValueError:
+        return 21600.0
+
+
+async def _terminate_subprocess(proc: asyncio.subprocess.Process) -> None:
+    """Terminate a running subprocess (and its POSIX process group) cleanly."""
+    if proc.returncode is not None:
+        return
+    if os.name == "posix":
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except OSError:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                return
+    else:
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            return
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=4.0)
+        return
+    except asyncio.TimeoutError:
+        pass
+    if os.name == "posix":
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                return
+    else:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            return
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=3.0)
+    except asyncio.TimeoutError:
+        pass
 
 
 def tail_log_lines(path: Path | None, max_lines: int = DEFAULT_LOG_TAIL_LINES) -> tuple[list[str], bool]:
@@ -132,7 +191,7 @@ def classify_run_result(
     joined = "\n".join(errors)
     last_err = errors[-1] if errors else ""
 
-    if (exit_code is not None and (exit_code & 16)) or _AUTH_HINT_RE.search(joined):
+    if (exit_code is not None and exit_code > 0 and (exit_code & 16)) or _AUTH_HINT_RE.search(joined):
         return "auth_error", "auth_error", last_err or "认证或 Cookie 可能已失效"
 
     if _CHALLENGE_HINT_RE.search(joined):
@@ -424,6 +483,7 @@ class TaskManager:
         with self.db.session() as conn:
             run = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
             if not run or run["status"] != "queued":
+                self.cancelled_runs.discard(run_id)
                 return
             task = (
                 conn.execute("SELECT * FROM tasks WHERE id = ?", (run["task_id"],)).fetchone()
@@ -435,377 +495,476 @@ class TaskManager:
             self.cancelled_runs.discard(run_id)
             return
 
-        urls: list[str] = json.loads(run["urls_json"])
-        simulate = bool(run["simulate"])
         log_path = Path(run["log_file"] or (self.logs_dir / f"run-{run_id}.log"))
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-
-        settings = get_app_settings(self.db)
-        base_conf = load_global_config(self.db)
-
-        if task is not None:
-            tkeys = task.keys()
-            opts = {
-                "proxy_mode": task["proxy_mode"],
-                "proxy_url": task["proxy_url"],
-                "subdir": task["subdir"],
-                "skip_mode": task["skip_mode"],
-                "filename_format": task["filename_format"] if "filename_format" in tkeys else "",
-                "input_file": task["input_file"] if "input_file" in tkeys else "",
-                "extra_args": task["extra_args"],
-                "use_archive": bool(task["use_archive"]),
-                "archive_backfill": bool(task["archive_backfill"]) if "archive_backfill" in tkeys else False,
-                "archive_name": task["archive_name"] if "archive_name" in tkeys else "",
-                "archive_dedup_profiles": parse_dedup_profile_ids(task["archive_dedup_profiles_json"])
-                if "archive_dedup_profiles_json" in tkeys
-                else [],
-                "site_profiles": parse_site_profiles_map(task["site_profiles_json"]) if "site_profiles_json" in tkeys else {},
-                "postprocess_mode": task["postprocess_mode"],
-                "postprocess_date_field": task["postprocess_date_field"] if "postprocess_date_field" in tkeys else "",
-                "postprocess_command": task["postprocess_command"] if "postprocess_command" in tkeys else "",
-            }
-            previous_status = task["last_status"]
-        else:
-            raw_opts = (
-                run["adhoc_opts_json"]
-                if "adhoc_opts_json" in run.keys() and run["adhoc_opts_json"]
-                else self.db.get_setting(f"adhoc_opts:{run_id}")
-            )
-            opts = json.loads(raw_opts) if raw_opts else {}
-            if self.db.get_setting(f"adhoc_opts:{run_id}") is not None:
-                self.db.delete_setting(f"adhoc_opts:{run_id}")
-            previous_status = None
-
-        selected_profiles = parse_site_profiles_map(opts.get("site_profiles"))
-        resolved_profiles = resolve_profiles_for_run(self.db, selected_profiles)
-        matched_sites = match_sites(
-            urls,
-            known_sites=list(resolved_profiles.keys()),
-            input_file=str(opts.get("input_file", "") or ""),
-        )
-        eff_archive_name = str(opts.get("archive_name", "") or "").strip()
-        if not eff_archive_name:
-            for s in matched_sites:
-                prof = resolved_profiles.get(s)
-                if prof:
-                    eff_archive_name = resolve_profile_archive_name(prof)
-                    break
-        target_archive_path = resolve_archive_path(eff_archive_name, get_data_dir())
-        dedup_ids = parse_dedup_profile_ids(opts.get("archive_dedup_profiles"))
-        extra_dedup_profiles = resolve_extra_dedup_profiles(
-            self.db,
-            dedup_ids,
-            matched_sites=matched_sites,
-            primary_profiles=resolved_profiles,
-            target_archive_name=eff_archive_name,
-        )
-        use_archive_flag = bool(opts.get("use_archive", False))
+        log_fh: Any = None
         tmp_archive_path: Path | None = None
-        merged_pre_entries: set[str] | None = None
-        effective_archive_path = target_archive_path
-        if use_archive_flag and not simulate and extra_dedup_profiles:
-            tmp_archive_path = get_data_dir() / f".runtime-archive-{run_id}.sqlite3"
-            extra_paths = [
-                Path(resolve_archive_path(resolve_profile_archive_name(p), get_data_dir()))
-                for p in extra_dedup_profiles
-            ]
-            merged_pre_entries = prepare_merged_archive(Path(target_archive_path), extra_paths, tmp_archive_path)
-            effective_archive_path = str(tmp_archive_path)
-
-        runtime_conf = synthesize_runtime_config(
-            base_conf,
-            global_proxy=settings["global_proxy"],
-            proxy_mode=opts.get("proxy_mode", "inherit"),
-            proxy_url=opts.get("proxy_url", ""),
-            subdir=opts.get("subdir", ""),
-            skip_mode=opts.get("skip_mode", ""),
-            filename_format=opts.get("filename_format", ""),
-            use_archive=use_archive_flag,
-            archive_backfill=bool(opts.get("archive_backfill", False)),
-            archive_path=effective_archive_path,
-            postprocess_mode=opts.get("postprocess_mode", "inherit"),
-            postprocess_date_field=opts.get("postprocess_date_field", ""),
-            postprocess_command=opts.get("postprocess_command", ""),
-            postprocess_default_sites=settings["postprocess_default_sites"],
-            postprocess_site_configs=settings.get("postprocess_site_configs"),
-            site_profiles=resolved_profiles,
-            download_dir=get_download_dir(),
-        )
-        secret_values = extract_secret_values(
-            runtime_conf,
-            extra_secrets=[opts.get("proxy_url", ""), settings["global_proxy"]],
-        )
-
-        tmp_conf_path = get_data_dir() / f".runtime-conf-{run_id}.json"
-        tmp_conf_path.write_text(json.dumps(runtime_conf, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_conf_path: Path | None = None
         tmp_input_path: Path | None = None
-
-        cmd = ["gallery-dl", "-c", str(tmp_conf_path)]
-        if simulate:
-            cmd.append("--simulate")
-        extra_raw = str(opts.get("extra_args", "") or "").strip()
-        if extra_raw:
-            try:
-                cmd.extend(shlex.split(extra_raw))
-            except ValueError:
-                pass
-
-        real_urls = [u for u in urls if u and not u.startswith("file:")]
-        input_file_name = str(opts.get("input_file", "") or "").strip()
-        cmd_desc = ""
-        input_error = ""
-        if input_file_name:
-            try:
-                safe_name = validate_input_filename(input_file_name)
-                inp_path = get_inputs_dir() / safe_name
-                if not inp_path.is_file():
-                    input_error = f"输入文件不存在: {inp_path}"
-                else:
-                    file_lines = [
-                        ln.strip()
-                        for ln in inp_path.read_text(encoding="utf-8", errors="replace").splitlines()
-                        if ln.strip() and not ln.strip().startswith("#")
-                    ]
-                    url_cnt = len(file_lines)
-                    if real_urls:
-                        combined = file_lines + real_urls
-                        tmp_input_path = get_data_dir() / f".runtime-input-{run_id}.txt"
-                        tmp_input_path.write_text("\n".join(combined) + "\n", encoding="utf-8")
-                        cmd.extend(["-i", str(tmp_input_path)])
-                        cmd_desc = (
-                            f"gallery-dl {' '.join(shlex.quote(x) for x in cmd[3:-2])} "
-                            f"-i <合并列表: {safe_name}({url_cnt}) + {len(real_urls)} 条 URL>"
-                        )
-                    elif url_cnt == 0:
-                        input_error = f"输入文件中没有有效 URL: {inp_path}"
-                    else:
-                        cmd.extend(["-i", str(inp_path)])
-                        cmd_desc = f"gallery-dl {' '.join(shlex.quote(x) for x in cmd[3:])} (共 {url_cnt} 条 URL)"
-            except ValueError as exc:
-                input_error = str(exc)
-        elif len(real_urls) > 5:
-            tmp_input_path = get_data_dir() / f".runtime-input-{run_id}.txt"
-            tmp_input_path.write_text("\n".join(real_urls) + "\n", encoding="utf-8")
-            cmd.extend(["-i", str(tmp_input_path)])
-            cmd_desc = f"gallery-dl {' '.join(shlex.quote(x) for x in cmd[3:-2])} -i <临时列表> (共 {len(real_urls)} 条 URL)"
-        else:
-            cmd.extend(real_urls)
-            cmd_desc = f"gallery-dl {' '.join(shlex.quote(x) for x in cmd[3:])}"
-
-        started_at = utc_now_iso()
+        finalized = False
+        secret_values: list[str] = []
         t0 = time.monotonic()
-        with self.db.session() as conn:
-            conn.execute("UPDATE runs SET status = 'running', started_at = ? WHERE id = ?", (started_at, run_id))
-        self._emit_global_event({"type": "run_started", "run_id": run_id})
-
-        downloaded_files: list[str] = []
-        skipped_count = 0
-        postprocess_ok = 0
-        postprocess_warn = 0
-        errors: list[str] = []
-        dl_dir = get_download_dir()
-
-        self.live_runs[run_id] = {
-            "started_mono": t0,
-            "downloaded_count": 0,
-            "skipped_count": 0,
-            "postprocess_ok": 0,
-            "postprocess_warn": 0,
-            "files": downloaded_files,
-        }
-        last_sse_stats_ts = 0.0
-        last_db_flush_ts = 0.0
-
-        def flush_progress(force_sse: bool = False, force_db: bool = False) -> None:
-            nonlocal last_sse_stats_ts, last_db_flush_ts
-            now_m = time.monotonic()
-            dur = round(now_m - t0, 1)
-            live = self.live_runs.get(run_id)
-            if live is not None:
-                live["downloaded_count"] = len(downloaded_files)
-                live["skipped_count"] = skipped_count
-                live["postprocess_ok"] = postprocess_ok
-                live["postprocess_warn"] = postprocess_warn
-
-            if force_sse or (now_m - last_sse_stats_ts >= 0.4):
-                last_sse_stats_ts = now_m
-                self._emit_run_event(
-                    run_id,
-                    {
-                        "type": "stats",
-                        "downloaded_count": len(downloaded_files),
-                        "skipped_count": skipped_count,
-                        "postprocess_ok": postprocess_ok,
-                        "postprocess_warn": postprocess_warn,
-                        "duration_sec": dur,
-                    },
-                )
-
-            if force_db or (now_m - last_db_flush_ts >= 2.0):
-                last_db_flush_ts = now_m
-                with self.db.session() as c_prog:
-                    c_prog.execute(
-                        """
-                        UPDATE runs
-                        SET downloaded_count = ?, skipped_count = ?, postprocess_ok = ?, postprocess_warn = ?, duration_sec = ?
-                        WHERE id = ?
-                        """,
-                        (len(downloaded_files), skipped_count, postprocess_ok, postprocess_warn, dur, run_id),
-                    )
 
         def write_and_emit(line_text: str) -> None:
             safe_line = redact_text(line_text, secret_values)
-            with log_path.open("a", encoding="utf-8") as lf:
-                lf.write(safe_line + "\n")
+            if log_fh is not None:
+                log_fh.write(safe_line + "\n")
+                log_fh.flush()
+            else:
+                with log_path.open("a", encoding="utf-8") as lf:
+                    lf.write(safe_line + "\n")
             self._emit_run_event(run_id, {"type": "log", "line": safe_line})
 
-        write_and_emit(f"[{datetime.now().astimezone():%F %T %Z}] ===== 开始执行 Run #{run_id}: {run['task_name']} =====")
-        if tmp_archive_path is not None and extra_dedup_profiles:
-            extra_names = ", ".join(f"{p['site']}:{p['name']}" for p in extra_dedup_profiles)
-            write_and_emit(f"[archive] 已加载额外去重来源: {extra_names}（仅读取，新增记录写回 {Path(target_archive_path).name}）")
-        if input_error:
-            errors.append(input_error)
-            write_and_emit(f"[manager][error] {input_error}")
-            exit_code: int | None = 1
-        else:
-            write_and_emit(f"[cmd] {cmd_desc}")
-            exit_code = None
-        proc: asyncio.subprocess.Process | None = None
         try:
-            if not input_error:
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT,
-                    start_new_session=True,
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_fh = log_path.open("a", encoding="utf-8")
+
+            urls: list[str] = json.loads(run["urls_json"])
+            simulate = bool(run["simulate"])
+
+            settings = get_app_settings(self.db)
+            base_conf = load_global_config(self.db)
+
+            if task is not None:
+                tkeys = task.keys()
+                opts = {
+                    "proxy_mode": task["proxy_mode"],
+                    "proxy_url": task["proxy_url"],
+                    "subdir": task["subdir"],
+                    "skip_mode": task["skip_mode"],
+                    "filename_format": task["filename_format"] if "filename_format" in tkeys else "",
+                    "input_file": task["input_file"] if "input_file" in tkeys else "",
+                    "extra_args": task["extra_args"],
+                    "use_archive": bool(task["use_archive"]),
+                    "archive_backfill": bool(task["archive_backfill"]) if "archive_backfill" in tkeys else False,
+                    "archive_name": task["archive_name"] if "archive_name" in tkeys else "",
+                    "archive_dedup_profiles": parse_dedup_profile_ids(task["archive_dedup_profiles_json"])
+                    if "archive_dedup_profiles_json" in tkeys
+                    else [],
+                    "site_profiles": parse_site_profiles_map(task["site_profiles_json"]) if "site_profiles_json" in tkeys else {},
+                    "postprocess_mode": task["postprocess_mode"],
+                    "postprocess_date_field": task["postprocess_date_field"] if "postprocess_date_field" in tkeys else "",
+                    "postprocess_command": task["postprocess_command"] if "postprocess_command" in tkeys else "",
+                }
+                previous_status = task["last_status"]
+            else:
+                raw_opts = (
+                    run["adhoc_opts_json"]
+                    if "adhoc_opts_json" in run.keys() and run["adhoc_opts_json"]
+                    else self.db.get_setting(f"adhoc_opts:{run_id}")
                 )
-                self.active_procs[run_id] = proc
-                assert proc.stdout is not None
-                while True:
-                    raw_bytes = await proc.stdout.readline()
-                    if not raw_bytes:
+                opts = json.loads(raw_opts) if raw_opts else {}
+                if self.db.get_setting(f"adhoc_opts:{run_id}") is not None:
+                    self.db.delete_setting(f"adhoc_opts:{run_id}")
+                previous_status = None
+
+            selected_profiles = parse_site_profiles_map(opts.get("site_profiles"))
+            resolved_profiles = resolve_profiles_for_run(self.db, selected_profiles)
+            matched_sites = match_sites(
+                urls,
+                known_sites=list(resolved_profiles.keys()),
+                input_file=str(opts.get("input_file", "") or ""),
+            )
+            eff_archive_name = str(opts.get("archive_name", "") or "").strip()
+            if not eff_archive_name:
+                for s in matched_sites:
+                    prof = resolved_profiles.get(s)
+                    if prof:
+                        eff_archive_name = resolve_profile_archive_name(prof)
                         break
-                    raw_line = raw_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
-                    parsed = parse_gallery_dl_line(raw_line, dl_dir)
-                    kind = parsed["kind"]
-                    if kind == "downloaded_file":
-                        downloaded_files.append(parsed["path"])
-                        self._emit_run_event(run_id, {"type": "file", "file_path": parsed["path"]})
-                        flush_progress(force_sse=True, force_db=True)
-                    elif kind == "skipped_file":
-                        skipped_count += 1
-                        flush_progress()
-                    elif kind == "postprocess_ok":
-                        postprocess_ok += 1
-                        flush_progress()
-                    elif kind == "postprocess_warn":
-                        postprocess_warn += 1
-                        flush_progress()
-                    elif kind == "error":
-                        errors.append(parsed["message"])
-                    write_and_emit(raw_line)
-                exit_code = await proc.wait()
+            target_archive_path = resolve_archive_path(eff_archive_name, get_data_dir())
+            dedup_ids = parse_dedup_profile_ids(opts.get("archive_dedup_profiles"))
+            extra_dedup_profiles = resolve_extra_dedup_profiles(
+                self.db,
+                dedup_ids,
+                matched_sites=matched_sites,
+                primary_profiles=resolved_profiles,
+                target_archive_name=eff_archive_name,
+            )
+            use_archive_flag = bool(opts.get("use_archive", False))
+            merged_pre_entries: set[str] | None = None
+            effective_archive_path = target_archive_path
+            if use_archive_flag and not simulate and extra_dedup_profiles:
+                tmp_archive_path = get_data_dir() / f".runtime-archive-{run_id}-{uuid.uuid4().hex[:8]}.sqlite3"
+                extra_paths = [
+                    Path(resolve_archive_path(resolve_profile_archive_name(p), get_data_dir()))
+                    for p in extra_dedup_profiles
+                ]
+                merged_pre_entries = prepare_merged_archive(Path(target_archive_path), extra_paths, tmp_archive_path)
+                effective_archive_path = str(tmp_archive_path)
+
+            runtime_conf = synthesize_runtime_config(
+                base_conf,
+                global_proxy=settings["global_proxy"],
+                proxy_mode=opts.get("proxy_mode", "inherit"),
+                proxy_url=opts.get("proxy_url", ""),
+                subdir=opts.get("subdir", ""),
+                skip_mode=opts.get("skip_mode", ""),
+                filename_format=opts.get("filename_format", ""),
+                use_archive=use_archive_flag,
+                archive_backfill=bool(opts.get("archive_backfill", False)),
+                archive_path=effective_archive_path,
+                postprocess_mode=opts.get("postprocess_mode", "inherit"),
+                postprocess_date_field=opts.get("postprocess_date_field", ""),
+                postprocess_command=opts.get("postprocess_command", ""),
+                postprocess_default_sites=settings["postprocess_default_sites"],
+                postprocess_site_configs=settings.get("postprocess_site_configs"),
+                site_profiles=resolved_profiles,
+                download_dir=get_download_dir(),
+            )
+            secret_values = extract_secret_values(
+                runtime_conf,
+                extra_secrets=[opts.get("proxy_url", ""), settings["global_proxy"]],
+            )
+
+            tmp_conf_path = get_data_dir() / f".runtime-conf-{run_id}-{uuid.uuid4().hex[:8]}.json"
+            write_private_text(tmp_conf_path, json.dumps(runtime_conf, ensure_ascii=False, indent=2))
+
+            cmd = ["gallery-dl", "-c", str(tmp_conf_path)]
+            if simulate:
+                cmd.append("--simulate")
+            extra_raw = str(opts.get("extra_args", "") or "").strip()
+            if extra_raw:
+                try:
+                    cmd.extend(shlex.split(extra_raw))
+                except ValueError:
+                    pass
+
+            real_urls = [u for u in urls if u and not u.startswith("file:")]
+            input_file_name = str(opts.get("input_file", "") or "").strip()
+            cmd_desc = ""
+            input_error = ""
+            if input_file_name:
+                try:
+                    safe_name = validate_input_filename(input_file_name)
+                    inp_path = get_inputs_dir() / safe_name
+                    if not inp_path.is_file():
+                        input_error = f"输入文件不存在: {inp_path}"
+                    else:
+                        file_lines = [
+                            ln.strip()
+                            for ln in inp_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                            if ln.strip() and not ln.strip().startswith("#")
+                        ]
+                        url_cnt = len(file_lines)
+                        if real_urls:
+                            combined = file_lines + real_urls
+                            tmp_input_path = get_data_dir() / f".runtime-input-{run_id}-{uuid.uuid4().hex[:8]}.txt"
+                            write_private_text(tmp_input_path, "\n".join(combined) + "\n")
+                            cmd.extend(["-i", str(tmp_input_path)])
+                            cmd_desc = (
+                                f"gallery-dl {' '.join(shlex.quote(x) for x in cmd[3:-2])} "
+                                f"-i <合并列表: {safe_name}({url_cnt}) + {len(real_urls)} 条 URL>"
+                            )
+                        elif url_cnt == 0:
+                            input_error = f"输入文件中没有有效 URL: {inp_path}"
+                        else:
+                            cmd.extend(["-i", str(inp_path)])
+                            cmd_desc = f"gallery-dl {' '.join(shlex.quote(x) for x in cmd[3:])} (共 {url_cnt} 条 URL)"
+                except ValueError as exc:
+                    input_error = str(exc)
+            elif len(real_urls) > 5:
+                tmp_input_path = get_data_dir() / f".runtime-input-{run_id}-{uuid.uuid4().hex[:8]}.txt"
+                write_private_text(tmp_input_path, "\n".join(real_urls) + "\n")
+                cmd.extend(["-i", str(tmp_input_path)])
+                cmd_desc = f"gallery-dl {' '.join(shlex.quote(x) for x in cmd[3:-2])} -i <临时列表> (共 {len(real_urls)} 条 URL)"
+            else:
+                cmd.extend(real_urls)
+                cmd_desc = f"gallery-dl {' '.join(shlex.quote(x) for x in cmd[3:])}"
+
+            started_at = utc_now_iso()
+            t0 = time.monotonic()
+            with self.db.session() as conn:
+                conn.execute("UPDATE runs SET status = 'running', started_at = ? WHERE id = ?", (started_at, run_id))
+            self._emit_global_event({"type": "run_started", "run_id": run_id})
+
+            downloaded_files: list[str] = []
+            skipped_count = 0
+            postprocess_ok = 0
+            postprocess_warn = 0
+            errors: list[str] = []
+            dl_dir = get_download_dir()
+
+            self.live_runs[run_id] = {
+                "started_mono": t0,
+                "downloaded_count": 0,
+                "skipped_count": 0,
+                "postprocess_ok": 0,
+                "postprocess_warn": 0,
+                "files": downloaded_files,
+            }
+            last_sse_stats_ts = 0.0
+            last_db_flush_ts = 0.0
+
+            def flush_progress(force_sse: bool = False, force_db: bool = False) -> None:
+                nonlocal last_sse_stats_ts, last_db_flush_ts
+                now_m = time.monotonic()
+                dur = round(now_m - t0, 1)
+                live = self.live_runs.get(run_id)
+                if live is not None:
+                    live["downloaded_count"] = len(downloaded_files)
+                    live["skipped_count"] = skipped_count
+                    live["postprocess_ok"] = postprocess_ok
+                    live["postprocess_warn"] = postprocess_warn
+
+                if force_sse or (now_m - last_sse_stats_ts >= 0.4):
+                    last_sse_stats_ts = now_m
+                    self._emit_run_event(
+                        run_id,
+                        {
+                            "type": "stats",
+                            "downloaded_count": len(downloaded_files),
+                            "skipped_count": skipped_count,
+                            "postprocess_ok": postprocess_ok,
+                            "postprocess_warn": postprocess_warn,
+                            "duration_sec": dur,
+                        },
+                    )
+
+                if force_db or (now_m - last_db_flush_ts >= 2.0):
+                    last_db_flush_ts = now_m
+                    with self.db.session() as c_prog:
+                        c_prog.execute(
+                            """
+                            UPDATE runs
+                            SET downloaded_count = ?, skipped_count = ?, postprocess_ok = ?, postprocess_warn = ?, duration_sec = ?
+                            WHERE id = ?
+                            """,
+                            (len(downloaded_files), skipped_count, postprocess_ok, postprocess_warn, dur, run_id),
+                        )
+
+            write_and_emit(f"[{datetime.now().astimezone():%F %T %Z}] ===== 开始执行 Run #{run_id}: {run['task_name']} =====")
+            if tmp_archive_path is not None and extra_dedup_profiles:
+                extra_names = ", ".join(f"{p['site']}:{p['name']}" for p in extra_dedup_profiles)
+                write_and_emit(f"[archive] 已加载额外去重来源: {extra_names}（仅读取，新增记录写回 {Path(target_archive_path).name}）")
+            if input_error:
+                errors.append(input_error)
+                write_and_emit(f"[manager][error] {input_error}")
+                exit_code: int | None = 1
+            else:
+                write_and_emit(f"[cmd] {cmd_desc}")
+                exit_code = None
+
+            proc: asyncio.subprocess.Process | None = None
+            idle_timeout = _subprocess_idle_timeout()
+            max_duration = _subprocess_max_duration()
+            timed_out = False
+            try:
+                if not input_error:
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+                    self.active_procs[run_id] = proc
+                    assert proc.stdout is not None
+                    while True:
+                        elapsed = time.monotonic() - t0
+                        remaining_total = max_duration - elapsed
+                        if remaining_total <= 0:
+                            timed_out = True
+                            timeout_msg = f"执行总时长超过上限 ({int(max_duration)}s)，已强制终止子进程"
+                            errors.append(timeout_msg)
+                            write_and_emit(f"[manager][error] {timeout_msg}")
+                            await _terminate_subprocess(proc)
+                            break
+                        step_timeout = min(idle_timeout, remaining_total) if idle_timeout > 0 else remaining_total
+                        try:
+                            raw_bytes = await asyncio.wait_for(proc.stdout.readline(), timeout=step_timeout)
+                        except asyncio.TimeoutError:
+                            timed_out = True
+                            is_total = (max_duration - (time.monotonic() - t0)) <= 0.05
+                            timeout_msg = (
+                                f"执行总时长超过上限 ({int(max_duration)}s)，已强制终止子进程"
+                                if is_total
+                                else f"子进程超过 {idle_timeout:g}s 无输出，已判定挂起并强制终止"
+                            )
+                            errors.append(timeout_msg)
+                            write_and_emit(f"[manager][error] {timeout_msg}")
+                            await _terminate_subprocess(proc)
+                            break
+                        if not raw_bytes:
+                            break
+                        raw_line = raw_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
+                        parsed = parse_gallery_dl_line(raw_line, dl_dir)
+                        kind = parsed["kind"]
+                        if kind == "downloaded_file":
+                            downloaded_files.append(parsed["path"])
+                            self._emit_run_event(run_id, {"type": "file", "file_path": parsed["path"]})
+                            flush_progress(force_sse=True, force_db=True)
+                        elif kind == "skipped_file":
+                            skipped_count += 1
+                            flush_progress()
+                        elif kind == "postprocess_ok":
+                            postprocess_ok += 1
+                            flush_progress()
+                        elif kind == "postprocess_warn":
+                            postprocess_warn += 1
+                            flush_progress()
+                        elif kind == "error":
+                            errors.append(parsed["message"])
+                        write_and_emit(raw_line)
+
+                    try:
+                        exit_code = await asyncio.wait_for(proc.wait(), timeout=15.0)
+                    except asyncio.TimeoutError:
+                        await _terminate_subprocess(proc)
+                        exit_code = proc.returncode
+                    if timed_out and (exit_code is None or exit_code == 0):
+                        exit_code = -1
+            except Exception as exc:
+                errors.append(str(exc))
+                write_and_emit(f"[manager][error] 进程执行异常: {exc}")
+            finally:
+                self.active_procs.pop(run_id, None)
+                if tmp_archive_path is not None and merged_pre_entries is not None:
+                    try:
+                        added_entries = commit_merged_archive_delta(tmp_archive_path, Path(target_archive_path), merged_pre_entries)
+                        write_and_emit(f"[archive] 已将 {added_entries} 条新增去重记录写回 {Path(target_archive_path).name}")
+                    except Exception as exc:
+                        write_and_emit(f"[archive][warn] 合并去重库回写失败: {exc}")
+
+            cancelled = run_id in self.cancelled_runs
+            self.cancelled_runs.discard(run_id)
+            duration_sec = round(time.monotonic() - t0, 2)
+            finished_at = utc_now_iso()
+
+            status, error_category, error_summary = classify_run_result(
+                exit_code, errors, len(downloaded_files), cancelled
+            )
+            write_and_emit(
+                f"[{datetime.now().astimezone():%F %T %Z}] ===== 执行结束: status={status}, exit={exit_code}, 新增={len(downloaded_files)}, 跳过={skipped_count}, 耗时={duration_sec:.1f}s ====="
+            )
+
+            with self.db.session() as conn:
+                conn.execute(
+                    """
+                    UPDATE runs
+                    SET status = ?, exit_code = ?, finished_at = ?, duration_sec = ?,
+                        downloaded_count = ?, skipped_count = ?, postprocess_ok = ?, postprocess_warn = ?,
+                        error_summary = ?, error_category = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        status,
+                        exit_code,
+                        finished_at,
+                        duration_sec,
+                        len(downloaded_files),
+                        skipped_count,
+                        postprocess_ok,
+                        postprocess_warn,
+                        error_summary,
+                        error_category,
+                        run_id,
+                    ),
+                )
+                for fpath in downloaded_files:
+                    conn.execute(
+                        "INSERT INTO run_files (run_id, file_path, status, created_at) VALUES (?, ?, 'downloaded', ?)",
+                        (run_id, fpath, finished_at),
+                    )
+                if run["task_id"] is not None:
+                    if status == "success":
+                        conn.execute(
+                            "UPDATE tasks SET last_run_id = ?, last_status = ?, last_run_at = ?, consecutive_failures = 0 WHERE id = ?",
+                            (run_id, status, finished_at, run["task_id"]),
+                        )
+                    elif status != "cancelled":
+                        conn.execute(
+                            "UPDATE tasks SET last_run_id = ?, last_status = ?, last_run_at = ?, consecutive_failures = consecutive_failures + 1 WHERE id = ?",
+                            (run_id, status, finished_at, run["task_id"]),
+                        )
+            finalized = True
+
+            if log_fh is not None:
+                log_fh.close()
+                log_fh = None
+
+            self.live_runs.pop(run_id, None)
+            self._emit_run_event(
+                run_id,
+                {
+                    "type": "stats",
+                    "downloaded_count": len(downloaded_files),
+                    "skipped_count": skipped_count,
+                    "postprocess_ok": postprocess_ok,
+                    "postprocess_warn": postprocess_warn,
+                    "duration_sec": duration_sec,
+                },
+            )
+            self._emit_run_event(run_id, {"type": "done", "status": status, "exit_code": exit_code})
+            self._emit_global_event({"type": "run_finished", "run_id": run_id, "status": status})
+
+            try:
+                await asyncio.to_thread(
+                    notifier.notify_run_finished,
+                    self.db,
+                    run_id=run_id,
+                    task_id=run["task_id"],
+                    task_name=run["task_name"],
+                    status=status,
+                    previous_status=previous_status,
+                    error_category=error_category,
+                    error_summary=error_summary,
+                    downloaded_count=len(downloaded_files),
+                    duration_sec=duration_sec,
+                    global_proxy=settings["global_proxy"],
+                )
+            except Exception as exc:
+                print(f"[notifier] failed to dispatch notification for run #{run_id}: {exc}", flush=True)
+
         except Exception as exc:
-            errors.append(str(exc))
-            write_and_emit(f"[manager][error] 进程执行异常: {exc}")
+            err_msg = redact_text(str(exc), secret_values)[:400] or type(exc).__name__
+            finished_at = utc_now_iso()
+            dur = round(time.monotonic() - t0, 2)
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                write_and_emit(f"[manager][error] 运行内部异常中断: {err_msg}")
+            except Exception:
+                pass
+            if not finalized:
+                try:
+                    with self.db.session() as conn:
+                        conn.execute(
+                            """
+                            UPDATE runs
+                            SET status = 'failed', finished_at = ?, duration_sec = ?,
+                                error_summary = ?, error_category = 'internal_error'
+                            WHERE id = ? AND status IN ('queued', 'running')
+                            """,
+                            (finished_at, dur, err_msg, run_id),
+                        )
+                        if run["task_id"] is not None:
+                            conn.execute(
+                                "UPDATE tasks SET last_run_id = ?, last_status = 'failed', last_run_at = ?, consecutive_failures = consecutive_failures + 1 WHERE id = ?",
+                                (run_id, finished_at, run["task_id"]),
+                            )
+                except Exception as db_exc:
+                    print(f"[runner] failed to persist fallback error state for run #{run_id}: {db_exc}", flush=True)
+                self._emit_run_event(run_id, {"type": "done", "status": "failed", "exit_code": None})
+                self._emit_global_event({"type": "run_finished", "run_id": run_id, "status": "failed"})
         finally:
             self.active_procs.pop(run_id, None)
-            if tmp_archive_path is not None and merged_pre_entries is not None:
+            self.live_runs.pop(run_id, None)
+            self.cancelled_runs.discard(run_id)
+            if log_fh is not None:
                 try:
-                    added_entries = commit_merged_archive_delta(tmp_archive_path, Path(target_archive_path), merged_pre_entries)
-                    write_and_emit(f"[archive] 已将 {added_entries} 条新增去重记录写回 {Path(target_archive_path).name}")
-                except Exception as exc:
-                    write_and_emit(f"[archive][warn] 合并去重库回写失败: {exc}")
+                    log_fh.close()
+                except Exception:
+                    pass
             for tmp_p in (tmp_conf_path, tmp_input_path):
                 if tmp_p is not None:
                     try:
                         tmp_p.unlink(missing_ok=True)
                     except Exception:
                         pass
-
-        cancelled = run_id in self.cancelled_runs
-        self.cancelled_runs.discard(run_id)
-        duration_sec = round(time.monotonic() - t0, 2)
-        finished_at = utc_now_iso()
-
-        status, error_category, error_summary = classify_run_result(
-            exit_code, errors, len(downloaded_files), cancelled
-        )
-        write_and_emit(
-            f"[{datetime.now().astimezone():%F %T %Z}] ===== 执行结束: status={status}, exit={exit_code}, 新增={len(downloaded_files)}, 跳过={skipped_count}, 耗时={duration_sec:.1f}s ====="
-        )
-
-        with self.db.session() as conn:
-            conn.execute(
-                """
-                UPDATE runs
-                SET status = ?, exit_code = ?, finished_at = ?, duration_sec = ?,
-                    downloaded_count = ?, skipped_count = ?, postprocess_ok = ?, postprocess_warn = ?,
-                    error_summary = ?, error_category = ?
-                WHERE id = ?
-                """,
-                (
-                    status,
-                    exit_code,
-                    finished_at,
-                    duration_sec,
-                    len(downloaded_files),
-                    skipped_count,
-                    postprocess_ok,
-                    postprocess_warn,
-                    error_summary,
-                    error_category,
-                    run_id,
-                ),
-            )
-            for fpath in downloaded_files:
-                conn.execute(
-                    "INSERT INTO run_files (run_id, file_path, status, created_at) VALUES (?, ?, 'downloaded', ?)",
-                    (run_id, fpath, finished_at),
-                )
-            if run["task_id"] is not None:
-                if status == "success":
-                    conn.execute(
-                        "UPDATE tasks SET last_run_id = ?, last_status = ?, last_run_at = ?, consecutive_failures = 0 WHERE id = ?",
-                        (run_id, status, finished_at, run["task_id"]),
-                    )
-                elif status != "cancelled":
-                    conn.execute(
-                        "UPDATE tasks SET last_run_id = ?, last_status = ?, last_run_at = ?, consecutive_failures = consecutive_failures + 1 WHERE id = ?",
-                        (run_id, status, finished_at, run["task_id"]),
-                    )
-
-        self.live_runs.pop(run_id, None)
-        self._emit_run_event(
-            run_id,
-            {
-                "type": "stats",
-                "downloaded_count": len(downloaded_files),
-                "skipped_count": skipped_count,
-                "postprocess_ok": postprocess_ok,
-                "postprocess_warn": postprocess_warn,
-                "duration_sec": duration_sec,
-            },
-        )
-        self._emit_run_event(run_id, {"type": "done", "status": status, "exit_code": exit_code})
-        self._emit_global_event({"type": "run_finished", "run_id": run_id, "status": status})
-
-        try:
-            notifier.notify_run_finished(
-                self.db,
-                run_id=run_id,
-                task_id=run["task_id"],
-                task_name=run["task_name"],
-                status=status,
-                previous_status=previous_status,
-                error_category=error_category,
-                error_summary=error_summary,
-                downloaded_count=len(downloaded_files),
-                duration_sec=duration_sec,
-                global_proxy=settings["global_proxy"],
-            )
-        except Exception as exc:
-            print(f"[notifier] failed to dispatch notification for run #{run_id}: {exc}", flush=True)
+            if tmp_archive_path is not None:
+                for p in (tmp_archive_path, Path(f"{tmp_archive_path}-wal"), Path(f"{tmp_archive_path}-shm")):
+                    try:
+                        p.unlink(missing_ok=True)
+                    except Exception:
+                        pass
 
     def _cleanup_old_logs(self, retention_days: int) -> None:
         cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)

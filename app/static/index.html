@@ -192,7 +192,7 @@
               <input id="nd-file" type="file" accept=".txt,text/plain" class="fl-file-input" aria-label="上传本地 .txt 链接列表">
               <button type="button" class="fl-btn subtle xs hidden" id="nd-file-clear">清除</button>
             </div>
-            <span class="hint">仅在本次提交时解析入队，不会写入 NAS /data/inputs/</span>
+            <span class="hint">仅在本次提交时解析入队，不会写入容器 /data/inputs/（宿主机 ./data/inputs/）</span>
             <div id="nd-file-status" class="xs muted hidden"></div>
           </div>
 
@@ -200,7 +200,7 @@
             <select id="nd-input-file" aria-label="选择 NAS 列表">
               <option value="">不使用 NAS 列表</option>
             </select>
-            <span class="hint">读取 /data/inputs/ 下已保存的链接列表</span>
+            <span class="hint">读取容器 /data/inputs/（对应宿主机 ./data/inputs/）下的 .txt 列表</span>
           </div>
         </div>
 
@@ -252,7 +252,25 @@
     </form>
   </dialog>
 
-  <div id="toast-region" class="fl-toast-region" role="status" aria-live="polite"></div>
+  <!-- ============ Anchored Confirm Popover ============ -->
+  <div id="confirm-popover" popover="auto" class="fl-flyout confirm-popover" role="alertdialog" aria-labelledby="confirm-popover-title" aria-describedby="confirm-popover-message">
+    <div class="confirm-popover-head">
+      <span class="confirm-popover-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9 2.6 17.2A2 2 0 0 0 4.3 20.2h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4.2M12 16.9h.01"/></svg>
+      </span>
+      <div class="confirm-popover-copy">
+        <strong id="confirm-popover-title" class="confirm-popover-title">确认操作</strong>
+        <p id="confirm-popover-message" class="confirm-popover-message"></p>
+      </div>
+    </div>
+    <div class="confirm-popover-foot">
+      <button type="button" id="confirm-popover-cancel" class="fl-btn sm">取消</button>
+      <button type="button" id="confirm-popover-ok" class="fl-btn accent sm">确定</button>
+    </div>
+  </div>
+
+  <div id="toast-region" popover="manual" class="fl-toast-region" role="region" aria-label="操作通知"></div>
+  <div id="toast-sr-live" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
   <script type="module" src="/static/js/main.js"></script>
 </body>
 </html>

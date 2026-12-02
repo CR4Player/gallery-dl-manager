@@ -220,6 +220,27 @@ class ConfigManagerTests(unittest.TestCase):
             "exiftool",
         )
 
+    def test_corrupt_legacy_conf_skipped_and_private_write(self):
+        from app.config_manager import write_private_text
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = Database(root / "app.db")
+            db.init_schema()
+            bad_legacy = root / "broken.conf"
+            bad_legacy.write_text("{not valid json!!!", encoding="utf-8")
+
+            changed = import_legacy_if_needed(db, legacy_path=bad_legacy, import_tasks_enabled=False)
+            self.assertFalse(changed)
+            conf = load_global_config(db)
+            self.assertIn("extractor", conf)
+
+            secret_file = root / "nested" / ".runtime-secret.json"
+            write_private_text(secret_file, '{"secret":"ok"}')
+            self.assertEqual(secret_file.read_text(encoding="utf-8"), '{"secret":"ok"}')
+            if os.name == "posix":
+                self.assertEqual(secret_file.stat().st_mode & 0o777, 0o600)
+
 
 if __name__ == "__main__":
     unittest.main()

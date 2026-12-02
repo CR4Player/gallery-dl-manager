@@ -199,12 +199,18 @@ export async function renderRuns(container, route, ctx) {
           {
             type: "button",
             class: "fl-btn danger sm",
-            onClick: async () => {
-              const ok = await confirmModal({ title: "中止运行", message: `确定中止 Run #${run.id} 吗？`, okText: "中止", danger: true });
+            onClick: async (e) => {
+              const ok = await confirmModal({
+                title: "中止运行",
+                message: `确定中止 Run #${run.id} 吗？`,
+                okText: "中止",
+                danger: true,
+                anchor: e.currentTarget,
+              });
               if (!ok) return;
               try {
                 await api.post(`/api/runs/${run.id}/cancel`, {});
-                toast(`已发送中止信号 Run #${run.id}`);
+                toast(`已确认：已发送中止信号 Run #${run.id}`, "ok");
                 if (!activeEs) {
                   loadRunDetail(run.id);
                 }
@@ -224,13 +230,20 @@ export async function renderRuns(container, route, ctx) {
           {
             type: "button",
             class: "fl-btn sm",
-            onClick: async () => {
+            onClick: async (e) => {
+              const ok = await confirmModal({
+                title: "确认重新运行",
+                message: `确定基于 Run #${run.id} 重新触发一次运行吗？`,
+                okText: "重新运行",
+                anchor: e.currentTarget,
+              });
+              if (!ok) return;
               try {
                 const res = await api.post(`/api/runs/${run.id}/retry`, {});
                 if (res?.already_active) {
-                  toast(`关联任务已在运行或排队中 (Run #${res.run_id})`);
+                  toast(`已确认：关联任务已在运行或排队中 (Run #${res.run_id})`, "ok");
                 } else {
-                  toast(res?.run_id ? `已创建重试 Run #${res.run_id}` : "已加入重试队列");
+                  toast(res?.run_id ? `已确认：已创建重试 Run #${res.run_id}` : "已确认：已加入重试队列", "ok");
                 }
                 if (res?.run_id) navigate(`#runs/${res.run_id}`);
               } catch (err) {
