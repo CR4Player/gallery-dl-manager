@@ -517,8 +517,8 @@ def create_app(db: Database | None = None) -> Starlette:
             task_stats = conn.execute("""
                 SELECT
                     COUNT(*) as total,
-                    SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END) as enabled,
-                    SUM(CASE WHEN consecutive_failures > 0 THEN 1 ELSE 0 END) as failing
+                    COALESCE(SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END), 0) as enabled,
+                    COALESCE(SUM(CASE WHEN consecutive_failures > 0 THEN 1 ELSE 0 END), 0) as failing
                 FROM tasks
             """).fetchone()
             task_total = task_stats['total']
