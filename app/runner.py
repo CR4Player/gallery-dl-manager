@@ -16,17 +16,29 @@ from typing import Any
 from app import cron as cron_mod
 from app import notifier
 from app.config_manager import (
+    commit_merged_archive_delta,
     count_valid_urls,
     extract_secret_values,
     get_app_settings,
     get_download_dir,
     get_inputs_dir,
     load_global_config,
+    prepare_merged_archive,
     redact_text,
+    resolve_archive_path,
     synthesize_runtime_config,
+    validate_archive_name,
     validate_input_filename,
 )
 from app.db import Database, get_data_dir, utc_now_iso
+from app.insights import match_sites
+from app.site_profiles import (
+    parse_dedup_profile_ids,
+    parse_site_profiles_map,
+    resolve_extra_dedup_profiles,
+    resolve_profile_archive_name,
+    resolve_profiles_for_run,
+)
 
 DEFAULT_LOG_TAIL_LINES = 300
 MAX_LOG_TAIL_LINES = 2000
@@ -303,6 +315,9 @@ class TaskManager:
         extra_args: str = "",
         use_archive: bool = False,
         archive_backfill: bool = False,
+        archive_name: str = "",
+        archive_dedup_profiles: list[int] | None = None,
+        site_profiles: dict[str, int] | None = None,
         postprocess_mode: str = "inherit",
         postprocess_date_field: str = "",
         postprocess_command: str = "",
@@ -313,6 +328,9 @@ class TaskManager:
         safe_input_file = validate_input_filename(input_file) if input_file.strip() else ""
         if not clean_urls and not safe_input_file:
             raise ValueError("请至少提供一个有效的 URL 或选择输入文件")
+        safe_archive_name = validate_archive_name(archive_name) if archive_name.strip() else ""
+        clean_profiles = parse_site_profiles_map(site_profiles)
+        clean_dedup_profiles = parse_dedup_profile_ids(archive_dedup_profiles)
 
         now = utc_now_iso()
         adhoc_opts = {
@@ -325,6 +343,9 @@ class TaskManager:
             "extra_args": extra_args,
             "use_archive": use_archive,
             "archive_backfill": archive_backfill,
+            "archive_name": safe_archive_name,
+            "archive_dedup_profiles": clean_dedup_profiles,
+            "site_profiles": clean_profiles,
             "postprocess_mode": postprocess_mode,
             "postprocess_date_field": postprocess_date_field,
             "postprocess_command": postprocess_command,
@@ -421,7 +442,6 @@ class TaskManager:
 
         settings = get_app_settings(self.db)
         base_conf = load_global_config(self.db)
-        archive_path = str(get_data_dir() / "archive.sqlite3")
 
         if task is not None:
             tkeys = task.keys()
@@ -435,6 +455,11 @@ class TaskManager:
                 "extra_args": task["extra_args"],
                 "use_archive": bool(task["use_archive"]),
                 "archive_backfill": bool(task["archive_backfill"]) if "archive_backfill" in tkeys else False,
+                "archive_name": task["archive_name"] if "archive_name" in tkeys else "",
+                "archive_dedup_profiles": parse_dedup_profile_ids(task["archive_dedup_profiles_json"])
+                if "archive_dedup_profiles_json" in tkeys
+                else [],
+                "site_profiles": parse_site_profiles_map(task["site_profiles_json"]) if "site_profiles_json" in tkeys else {},
                 "postprocess_mode": task["postprocess_mode"],
                 "postprocess_date_field": task["postprocess_date_field"] if "postprocess_date_field" in tkeys else "",
                 "postprocess_command": task["postprocess_command"] if "postprocess_command" in tkeys else "",
@@ -451,6 +476,42 @@ class TaskManager:
                 self.db.delete_setting(f"adhoc_opts:{run_id}")
             previous_status = None
 
+        selected_profiles = parse_site_profiles_map(opts.get("site_profiles"))
+        resolved_profiles = resolve_profiles_for_run(self.db, selected_profiles)
+        matched_sites = match_sites(
+            urls,
+            known_sites=list(resolved_profiles.keys()),
+            input_file=str(opts.get("input_file", "") or ""),
+        )
+        eff_archive_name = str(opts.get("archive_name", "") or "").strip()
+        if not eff_archive_name:
+            for s in matched_sites:
+                prof = resolved_profiles.get(s)
+                if prof:
+                    eff_archive_name = resolve_profile_archive_name(prof)
+                    break
+        target_archive_path = resolve_archive_path(eff_archive_name, get_data_dir())
+        dedup_ids = parse_dedup_profile_ids(opts.get("archive_dedup_profiles"))
+        extra_dedup_profiles = resolve_extra_dedup_profiles(
+            self.db,
+            dedup_ids,
+            matched_sites=matched_sites,
+            primary_profiles=resolved_profiles,
+            target_archive_name=eff_archive_name,
+        )
+        use_archive_flag = bool(opts.get("use_archive", False))
+        tmp_archive_path: Path | None = None
+        merged_pre_entries: set[str] | None = None
+        effective_archive_path = target_archive_path
+        if use_archive_flag and not simulate and extra_dedup_profiles:
+            tmp_archive_path = get_data_dir() / f".runtime-archive-{run_id}.sqlite3"
+            extra_paths = [
+                Path(resolve_archive_path(resolve_profile_archive_name(p), get_data_dir()))
+                for p in extra_dedup_profiles
+            ]
+            merged_pre_entries = prepare_merged_archive(Path(target_archive_path), extra_paths, tmp_archive_path)
+            effective_archive_path = str(tmp_archive_path)
+
         runtime_conf = synthesize_runtime_config(
             base_conf,
             global_proxy=settings["global_proxy"],
@@ -459,14 +520,15 @@ class TaskManager:
             subdir=opts.get("subdir", ""),
             skip_mode=opts.get("skip_mode", ""),
             filename_format=opts.get("filename_format", ""),
-            use_archive=bool(opts.get("use_archive", False)),
+            use_archive=use_archive_flag,
             archive_backfill=bool(opts.get("archive_backfill", False)),
-            archive_path=archive_path,
+            archive_path=effective_archive_path,
             postprocess_mode=opts.get("postprocess_mode", "inherit"),
             postprocess_date_field=opts.get("postprocess_date_field", ""),
             postprocess_command=opts.get("postprocess_command", ""),
             postprocess_default_sites=settings["postprocess_default_sites"],
             postprocess_site_configs=settings.get("postprocess_site_configs"),
+            site_profiles=resolved_profiles,
             download_dir=get_download_dir(),
         )
         secret_values = extract_secret_values(
@@ -598,6 +660,9 @@ class TaskManager:
             self._emit_run_event(run_id, {"type": "log", "line": safe_line})
 
         write_and_emit(f"[{datetime.now().astimezone():%F %T %Z}] ===== 开始执行 Run #{run_id}: {run['task_name']} =====")
+        if tmp_archive_path is not None and extra_dedup_profiles:
+            extra_names = ", ".join(f"{p['site']}:{p['name']}" for p in extra_dedup_profiles)
+            write_and_emit(f"[archive] 已加载额外去重来源: {extra_names}（仅读取，新增记录写回 {Path(target_archive_path).name}）")
         if input_error:
             errors.append(input_error)
             write_and_emit(f"[manager][error] {input_error}")
@@ -645,6 +710,12 @@ class TaskManager:
             write_and_emit(f"[manager][error] 进程执行异常: {exc}")
         finally:
             self.active_procs.pop(run_id, None)
+            if tmp_archive_path is not None and merged_pre_entries is not None:
+                try:
+                    added_entries = commit_merged_archive_delta(tmp_archive_path, Path(target_archive_path), merged_pre_entries)
+                    write_and_emit(f"[archive] 已将 {added_entries} 条新增去重记录写回 {Path(target_archive_path).name}")
+                except Exception as exc:
+                    write_and_emit(f"[archive][warn] 合并去重库回写失败: {exc}")
             for tmp_p in (tmp_conf_path, tmp_input_path):
                 if tmp_p is not None:
                     try:

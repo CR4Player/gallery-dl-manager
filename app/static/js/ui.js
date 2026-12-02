@@ -1,6 +1,58 @@
 import { el } from "./util.js";
 import { icon } from "./icons.js";
 
+let tipListenersBound = false;
+function bindGlobalTipListeners() {
+  if (tipListenersBound || typeof document === "undefined") return;
+  tipListenersBound = true;
+  document.addEventListener("click", (e) => {
+    const inside = e.target?.closest?.(".fl-help-tip");
+    document.querySelectorAll(".fl-help-tip.is-open").forEach((node) => {
+      if (node !== inside) node.classList.remove("is-open");
+    });
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      document.querySelectorAll(".fl-help-tip.is-open").forEach((node) => node.classList.remove("is-open"));
+    }
+  });
+}
+
+/** Accessible hover/focus/click `?` tooltip badge. */
+export function helpTip(text, { align = "center" } = {}) {
+  const clean = String(text || "").trim();
+  if (!clean) return null;
+  bindGlobalTipListeners();
+
+  const btn = el("button", { type: "button", class: "fl-help-btn", "aria-label": "查看说明" }, "?");
+  const bubble = el("span", { class: "fl-help-bubble", role: "tooltip" }, clean);
+  const wrap = el("span", { class: "fl-help-tip", "data-align": align, "data-pos": "top" }, btn, bubble);
+
+  const positionTip = () => {
+    const rect = btn.getBoundingClientRect();
+    const margin = 150;
+    let nextAlign = align;
+    if (rect.left < margin) nextAlign = "start";
+    else if (window.innerWidth - rect.right < margin) nextAlign = "end";
+    else if (align === "center") nextAlign = "center";
+    wrap.dataset.align = nextAlign;
+    wrap.dataset.pos = rect.top < 110 ? "bottom" : "top";
+  };
+
+  wrap.addEventListener("mouseenter", positionTip);
+  btn.addEventListener("focus", positionTip);
+  btn.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    positionTip();
+    const opening = !wrap.classList.contains("is-open");
+    document.querySelectorAll(".fl-help-tip.is-open").forEach((node) => node.classList.remove("is-open"));
+    if (opening) wrap.classList.add("is-open");
+  });
+
+  return wrap;
+}
+
 /** Fluent-style page header with title, subtitle and trailing commands. */
 export function pageHead({ title, subtitle = "", eyebrow = "", actions = [], extra = null }) {
   return el(
@@ -20,8 +72,9 @@ export function pageHead({ title, subtitle = "", eyebrow = "", actions = [], ext
   );
 }
 
-/** Card header with optional icon, subtitle and actions. */
-export function cardHead(title, { subtitle = "", iconName = "", actions = [] } = {}) {
+/** Card header with optional icon, subtitle, tooltip and actions. */
+export function cardHead(title, { subtitle = "", iconName = "", tooltip = "", actions = [] } = {}) {
+  const tipNode = tooltip ? helpTip(tooltip) : null;
   return el(
     "div",
     { class: "card-head" },
@@ -32,7 +85,7 @@ export function cardHead(title, { subtitle = "", iconName = "", actions = [] } =
       el(
         "div",
         null,
-        el("h2", { class: "fl-card-title" }, title),
+        el("h2", { class: "fl-card-title card-head-title-row" }, el("span", null, title), tipNode),
         subtitle ? el("div", { class: "card-head-sub" }, subtitle) : null
       )
     ),
@@ -101,11 +154,15 @@ export function breadcrumb(items = []) {
 }
 
 /** Labelled form field. */
-export function field(labelText, control, { hint = "", extra = null, htmlFor = "" } = {}) {
+export function field(labelText, control, { hint = "", tooltip = "", extra = null, htmlFor = "" } = {}) {
+  const tipNode = tooltip ? helpTip(tooltip) : null;
+  const labelNode = tipNode
+    ? el("div", { class: "field-label-row" }, el("label", htmlFor ? { htmlFor } : null, labelText), tipNode)
+    : el("label", htmlFor ? { htmlFor } : null, labelText);
   return el(
     "div",
     { class: "field" },
-    el("label", htmlFor ? { htmlFor } : null, labelText),
+    labelNode,
     control,
     hint ? el("span", { class: "hint" }, hint) : null,
     extra

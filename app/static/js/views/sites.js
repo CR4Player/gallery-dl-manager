@@ -29,27 +29,24 @@ function extractQueryHost(raw) {
 }
 
 export async function renderSites(container) {
-  const [healthRes, overviewRes, syncRes, extractorsRes] = await Promise.all([
-    api.get("/api/sites/health").catch(() => null),
-    api.get("/api/config/overview").catch(() => null),
+  const [profilesRes, syncRes, extractorsRes] = await Promise.all([
+    api.get("/api/site-profiles").catch(() => null),
     api.get("/api/twitter-sync/status").catch(() => null),
     api.get("/api/extractors").catch(() => null),
   ]);
 
-  const rawHealthList = Array.isArray(healthRes?.sites)
-    ? healthRes.sites
-    : Array.isArray(overviewRes?.sites)
-      ? overviewRes.sites
-      : [];
-
-  // Only show sites explicitly configured in global config
-  const configuredMap = {};
-  for (const item of rawHealthList) {
-    if (item && typeof item === "object" && typeof item.site === "string" && item.site && item.configured) {
-      configuredMap[item.site] = item;
-    }
+  const profiles = Array.isArray(profilesRes?.profiles) ? profilesRes.profiles : [];
+  const siteCounts = {};
+  const configuredSet = new Set();
+  for (const p of profiles) {
+    if (!p || typeof p !== "object" || !p.site) continue;
+    siteCounts[p.site] = (siteCounts[p.site] || 0) + 1;
+    configuredSet.add(p.site);
   }
-  const configuredSet = new Set(Object.keys(configuredMap));
+  const defaultTwitterProfile =
+    profiles.find((p) => p.site === "twitter" && p.is_default) ||
+    profiles.find((p) => p.site === "twitter") ||
+    null;
 
   const catalogMap = new Map();
   for (const item of buildFallbackExtractors()) {
@@ -76,26 +73,27 @@ export async function renderSites(container) {
   function renderGrid() {
     gridEl.innerHTML = "";
     const rank = { error: 0, warn: 1, ok: 2, unknown: 3 };
-    const entries = [...configuredSet]
-      .filter((key) => {
+    const entries = profiles
+      .filter((p) => {
         if (!searchQuery) return true;
-        const h = configuredMap[key];
-        const domains = (h?.domains || SITE_DOMAINS[key] || []).join(" ");
-        const label = SITE_LABELS[key] || "";
-        return `${key} ${label} ${domains}`.toLowerCase().includes(searchQuery);
+        const domains = (p.domains || SITE_DOMAINS[p.site] || []).join(" ");
+        const label = SITE_LABELS[p.site] || catalogMap.get(p.site)?.label || "";
+        return `${p.site} ${p.name || ""} ${label} ${domains}`.toLowerCase().includes(searchQuery);
       })
       .sort((a, b) => {
-        const ha = configuredMap[a] || {};
-        const hb = configuredMap[b] || {};
-        const ra = rank[ha.health || "unknown"] ?? 9;
-        const rb = rank[hb.health || "unknown"] ?? 9;
+        const ra = rank[a.health || "unknown"] ?? 9;
+        const rb = rank[b.health || "unknown"] ?? 9;
         if (ra !== rb) return ra - rb;
-        return a.localeCompare(b);
+        const siteCmp = String(a.site || "").localeCompare(String(b.site || ""));
+        if (siteCmp !== 0) return siteCmp;
+        const defCmp = Number(Boolean(b.is_default)) - Number(Boolean(a.is_default));
+        if (defCmp !== 0) return defCmp;
+        return Number(a.id || 0) - Number(b.id || 0);
       });
 
     countEl.textContent = searchQuery
-      ? `${entries.length} / ${configuredSet.size} 个已配置站点`
-      : `${configuredSet.size} 个已配置站点`;
+      ? `${entries.length} / ${profiles.length} 个配置档案`
+      : `${profiles.length} 个配置档案`;
 
     if (!entries.length) {
       gridEl.appendChild(
@@ -103,19 +101,19 @@ export async function renderSites(container) {
           "div",
           { class: "fl-card", style: { gridColumn: "1 / -1" } },
           emptyState(
-            configuredSet.size
+            profiles.length
               ? "调整搜索关键字后重试"
-              : "尚未配置任何站点凭据或后处理规则，点击右上角「添加站点配置」开始。",
+              : "尚未配置任何站点档案或后处理规则，点击右上角「添加站点配置」开始。",
             "globe",
-            configuredSet.size ? "没有匹配的已配置站点" : "暂无已配置站点"
+            profiles.length ? "没有匹配的站点配置档案" : "暂无站点配置档案"
           )
         )
       );
       return;
     }
 
-    for (const key of entries) {
-      const info = configuredMap[key] || {};
+    for (const info of entries) {
+      const key = info.site;
       const health = info.health || "unknown";
       const domainList = info.domains || SITE_DOMAINS[key] || [];
       const domains = domainList.slice(0, 3).join(", ");
@@ -124,11 +122,13 @@ export async function renderSites(container) {
       const hasCreds = Boolean(info.has_credentials || cookieCount > 0 || authCount > 0);
       const taskCount = Array.isArray(info.task_ids) ? info.task_ids.length : 0;
       const label = SITE_LABELS[key] || catalogMap.get(key)?.label || key;
+      const multiCount = siteCounts[key] || 0;
+      const showProfileBadge = multiCount > 1 || (info.name && info.name !== "默认" && info.name !== "默认档案");
 
       gridEl.appendChild(
         el(
           "a",
-          { class: "site-card", href: `#site/${encodeURIComponent(key)}` },
+          { class: "site-card", href: `#site/profile/${encodeURIComponent(info.id)}` },
           el(
             "div",
             { class: "site-card-top" },
@@ -153,6 +153,8 @@ export async function renderSites(container) {
           el(
             "div",
             { class: "site-meta" },
+            showProfileBadge ? el("span", { class: "fl-badge info" }, `档案: ${info.name}`) : null,
+            multiCount > 1 && info.is_default ? el("span", { class: "fl-badge ok" }, "默认") : null,
             cookieCount > 0
               ? el("span", { class: "fl-badge info" }, `${cookieCount} 项 Cookie`)
               : hasCreds
@@ -160,6 +162,13 @@ export async function renderSites(container) {
                 : el("span", { class: "fl-badge neutral" }, "无独立凭据"),
             info.postprocess_enabled ? el("span", { class: "fl-badge ok" }, "ExifTool 开启") : null,
             taskCount > 0 ? el("span", { class: "fl-badge" }, `${taskCount} 个关联任务`) : null,
+            (multiCount > 1 || info.archive_name)
+              ? el(
+                  "span",
+                  { class: "fl-badge neutral", title: `/data/${info.effective_archive_name || info.archive_name || "archive.sqlite3"}` },
+                  `Archive: ${info.effective_archive_name || info.archive_name || "archive.sqlite3"}`
+                )
+              : null,
             info.skip ? el("span", { class: "fl-badge neutral", title: `Skip: ${info.skip}` }, `Skip: ${info.skip}`) : null
           ),
           el(
@@ -196,6 +205,12 @@ export async function renderSites(container) {
   let currentMatches = [];
   let activeIndex = -1;
 
+  const profileNameInput = el("input", {
+    type: "text",
+    placeholder: "档案名称（可选，如 小号 / 点赞专用，留空默认自动命名）",
+    "aria-label": "配置档案名称",
+    autocomplete: "off",
+  });
   const pickerInput = el("input", {
     type: "search",
     role: "combobox",
@@ -216,7 +231,7 @@ export async function renderSites(container) {
   const openSiteBtn = el(
     "button",
     { type: "submit", class: "fl-btn accent sm", disabled: true },
-    el("span", null, "打开配置")
+    el("span", null, "创建配置档案")
   );
 
   function filterExtractors(rawQuery) {
@@ -309,7 +324,7 @@ export async function renderSites(container) {
         : `${currentMatches.length} 个可选站点`;
 
     visible.forEach((item, idx) => {
-      const isConfigured = configuredSet.has(item.site);
+      const existingCount = siteCounts[item.site] || 0;
       const isSelected = item.site === selectedSite;
       if (isSelected) activeIndex = idx;
       const opt = el(
@@ -328,7 +343,7 @@ export async function renderSites(container) {
           },
           onDblclick: () => {
             selectedSite = item.site;
-            navigateToSelected();
+            createProfileAndNavigate();
           },
         },
         el(
@@ -345,7 +360,7 @@ export async function renderSites(container) {
             ? el("div", { class: "site-picker-opt-domains" }, item.domains.slice(0, 4).join(", "))
             : null
         ),
-        isConfigured ? el("span", { class: "fl-badge ok" }, "已配置") : null
+        existingCount > 0 ? el("span", { class: "fl-badge ok" }, `已有 ${existingCount} 个档案`) : null
       );
       pickerList.appendChild(opt);
     });
@@ -353,14 +368,33 @@ export async function renderSites(container) {
     openSiteBtn.disabled = !(selectedSite && validPresetKeys.has(selectedSite));
   }
 
-  function navigateToSelected() {
+  async function createProfileAndNavigate() {
     if (!selectedSite || !validPresetKeys.has(selectedSite)) {
       toast("请从下方列表中选择一个预设站点", "danger");
       return;
     }
     const target = selectedSite;
-    addSitePopover.hidePopover?.();
-    navigate(`#site/${encodeURIComponent(target)}`);
+    const existingCount = siteCounts[target] || 0;
+    const rawName = profileNameInput.value.trim();
+    const profileName = rawName || (existingCount === 0 ? "默认" : `配置 ${existingCount + 1}`);
+    openSiteBtn.disabled = true;
+    try {
+      const res = await api.post("/api/site-profiles", {
+        site: target,
+        name: profileName,
+      });
+      const createdId = res?.profile?.id;
+      addSitePopover.hidePopover?.();
+      if (createdId) {
+        navigate(`#site/profile/${encodeURIComponent(createdId)}`);
+      } else {
+        navigate(`#site/${encodeURIComponent(target)}`);
+      }
+    } catch (err) {
+      toast(`创建配置档案失败：${err.message}`, "danger");
+    } finally {
+      openSiteBtn.disabled = !(selectedSite && validPresetKeys.has(selectedSite));
+    }
   }
 
   const addSitePopover = el(
@@ -376,16 +410,17 @@ export async function renderSites(container) {
         class: "stack sm-gap",
         onSubmit: (e) => {
           e.preventDefault();
-          navigateToSelected();
+          createProfileAndNavigate();
         },
       },
       el(
         "div",
         { class: "stack xs-gap" },
-        el("div", { class: "site-add-popover-title" }, "添加站点配置"),
-        el("span", { class: "hint" }, "从 gallery-dl 预设 Extractor 中搜索站点名或网址")
+        el("div", { class: "site-add-popover-title" }, "添加站点配置档案"),
+        el("span", { class: "hint" }, "从 gallery-dl 预设 Extractor 搜索站点，同一站点可创建多套账号/档案")
       ),
       pickerInput,
+      profileNameInput,
       pickerList,
       el(
         "div",
@@ -429,13 +464,14 @@ export async function renderSites(container) {
         selectedSite = visible[0].site;
         syncSelectionUI();
       }
-      navigateToSelected();
+      createProfileAndNavigate();
     }
   });
 
   addSitePopover.addEventListener("toggle", (e) => {
     if (e.newState === "open") {
       pickerInput.value = "";
+      profileNameInput.value = "";
       selectedSite = "";
       activeIndex = -1;
       renderPickerList({ autoPick: false });
@@ -452,9 +488,27 @@ export async function renderSites(container) {
         iconName: "activity",
         title: "Twitter / X 永久红心历史同步服务",
         body: syncRes.token
-          ? `同步令牌已就绪 · 已归档 ${syncRes.count ?? 0} 条推文 ID（Archive ${syncRes.sources?.archive_sqlite ?? 0} / 磁盘 ${syncRes.sources?.disk ?? 0} / like.js ${syncRes.sources?.archive_js ?? 0} / 浏览器 ${syncRes.sources?.browser ?? 0}）`
-          : "进入 Twitter 站点配置可获取同步令牌与一键油猴脚本",
-        actions: [el("a", { class: "fl-btn sm", href: "#site/twitter" }, el("span", null, "管理同步"), icon("chevron-right", 13))],
+          ? `共 ${(syncRes.profiles || []).length} 个 Twitter 凭据 · 累计归档 ${syncRes.count ?? 0} 条推文 ID（支持按凭据独立记录与账号校验）`
+          : "前往同步设置页管理各 Twitter 凭据统计、Token 与油猴脚本",
+        actions: [
+          el(
+            "a",
+            {
+              class: "fl-btn sm",
+              href: "#twitter-sync",
+            },
+            el("span", null, "查看统计")
+          ),
+          el(
+            "a",
+            {
+              class: "fl-btn sm",
+              href: "#settings/twitter-sync",
+            },
+            el("span", null, "同步设置"),
+            icon("chevron-right", 13)
+          ),
+        ],
       })
     : null;
 
@@ -465,9 +519,9 @@ export async function renderSites(container) {
       "div",
       { class: "page-body" },
       pageHead({
-        eyebrow: "Sites & credentials",
-        title: "站点与凭据",
-        subtitle: "仅展示已在全局配置中的站点；可通过右上角按预设 Extractor 添加新站点",
+        eyebrow: "Sites & profiles",
+        title: "站点与凭据档案",
+        subtitle: "多账号配置档案管理与任务独立绑定",
         actions: [addSiteBtn, addSitePopover],
       }),
       twitterCard,

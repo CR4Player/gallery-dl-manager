@@ -12,6 +12,7 @@ import { renderTaskDetail } from "./views/task-detail.js";
 import { renderRuns } from "./views/runs.js";
 import { renderSites } from "./views/sites.js";
 import { renderSiteDetail } from "./views/site-detail.js";
+import { renderTwitterSyncStats } from "./views/twitter-sync.js";
 import { renderSettings } from "./views/settings.js";
 
 const VIEWS = {
@@ -21,6 +22,7 @@ const VIEWS = {
   runs: renderRuns,
   sites: renderSites,
   "site-detail": renderSiteDetail,
+  "twitter-sync": renderTwitterSyncStats,
   settings: renderSettings,
 };
 

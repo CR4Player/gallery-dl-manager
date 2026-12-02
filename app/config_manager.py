@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shlex
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -49,6 +50,7 @@ SENSITIVE_KEYS = {
     "token",
     "access-token",
     "refresh-token",
+    "refresh_token",
     "client-secret",
     "secret",
     "auth_token",
@@ -660,9 +662,9 @@ def summarize_sites(
             continue
         cookies = val.get("cookies") if isinstance(val.get("cookies"), dict) else {}
         auth_fields = []
-        for field in ("username", "password", "api-key", "user-id", "browser", "user-agent"):
+        for field in ("username", "password", "api-key", "user-id", "refresh-token", "browser", "user-agent"):
             if field in val and val[field] not in (None, ""):
-                if field in ("password", "api-key"):
+                if field in ("password", "api-key", "refresh-token"):
                     auth_fields.append({"key": field, "masked": _mask_value(str(val[field]))})
                 else:
                     auth_fields.append({"key": field, "masked": str(val[field])})
@@ -708,6 +710,96 @@ def validate_safe_subdir(subdir: str) -> str:
     return "/".join(parts)
 
 
+def validate_archive_name(name: str) -> str:
+    """Validate optional single-segment archive DB filename inside DATA_DIR."""
+    cleaned = str(name or "").strip()
+    if not cleaned:
+        return ""
+    if "/" in cleaned or "\\" in cleaned or ".." in cleaned or ":" in cleaned:
+        raise ValueError("Archive 文件名不能包含路径分隔符或 '..'")
+    if len(cleaned) > 80:
+        raise ValueError("Archive 文件名长度不能超过 80 个字符")
+    if not cleaned.lower().endswith((".sqlite3", ".sqlite", ".db")):
+        cleaned += ".sqlite3"
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", cleaned):
+        raise ValueError("Archive 文件名仅允许字母、数字、点、下划线和连字符")
+    return cleaned
+
+
+def resolve_archive_path(archive_name: str = "", data_dir: Path | None = None) -> str:
+    """Resolve safe archive SQLite path inside DATA_DIR (defaults to archive.sqlite3)."""
+    base = data_dir if data_dir is not None else get_data_dir()
+    safe_name = validate_archive_name(archive_name)
+    return str(base / (safe_name or "archive.sqlite3"))
+
+
+def read_archive_entries(archive_path: Path) -> set[str]:
+    """Read all entry keys from a gallery-dl SQLite archive database (read-only)."""
+    if not archive_path.is_file():
+        return set()
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{archive_path}?mode=ro", uri=True, timeout=5.0)
+        rows = conn.execute("SELECT entry FROM archive").fetchall()
+        return {str(r[0]) for r in rows if r and r[0]}
+    except sqlite3.Error:
+        return set()
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def prepare_merged_archive(target_path: Path, extra_paths: list[Path], tmp_path: Path) -> set[str]:
+    """Build a temporary SQLite archive seeded with entries from target_path and extra_paths."""
+    pre_entries = read_archive_entries(target_path)
+    for ep in extra_paths:
+        if ep and ep != target_path:
+            pre_entries |= read_archive_entries(ep)
+
+    tmp_path.parent.mkdir(parents=True, exist_ok=True)
+    for p in (tmp_path, Path(f"{tmp_path}-wal"), Path(f"{tmp_path}-shm")):
+        p.unlink(missing_ok=True)
+
+    conn = sqlite3.connect(str(tmp_path), timeout=10.0)
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS archive (entry TEXT PRIMARY KEY) WITHOUT ROWID")
+        if pre_entries:
+            conn.executemany(
+                "INSERT OR IGNORE INTO archive (entry) VALUES (?)",
+                [(e,) for e in sorted(pre_entries)],
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    return pre_entries
+
+
+def commit_merged_archive_delta(tmp_path: Path, target_path: Path, pre_entries: set[str]) -> int:
+    """Persist only newly downloaded archive entries from tmp_path back to target_path and clean up."""
+    try:
+        after_entries = read_archive_entries(tmp_path)
+        new_entries = sorted(after_entries - pre_entries)
+        if new_entries:
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(target_path), timeout=10.0)
+            try:
+                conn.execute("CREATE TABLE IF NOT EXISTS archive (entry TEXT PRIMARY KEY) WITHOUT ROWID")
+                conn.executemany(
+                    "INSERT OR IGNORE INTO archive (entry) VALUES (?)",
+                    [(e,) for e in new_entries],
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        return len(new_entries)
+    finally:
+        for p in (tmp_path, Path(f"{tmp_path}-wal"), Path(f"{tmp_path}-shm")):
+            try:
+                p.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
 def synthesize_runtime_config(
     base_config: dict[str, Any],
     *,
@@ -725,11 +817,18 @@ def synthesize_runtime_config(
     postprocess_command: str = "",
     postprocess_default_sites: list[str] | None = None,
     postprocess_site_configs: dict[str, dict[str, Any]] | None = None,
+    site_profiles: dict[str, dict[str, Any]] | None = None,
     download_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Build per-run gallery-dl JSON config without mutating the stored base config."""
     conf = normalize_base_config(base_config)
     extractor = conf.setdefault("extractor", {})
+
+    if isinstance(site_profiles, dict):
+        for raw_site, prof in site_profiles.items():
+            site_key = str(raw_site or "").strip().lower()
+            if site_key and isinstance(prof, dict) and isinstance(prof.get("config"), dict):
+                extractor[site_key] = copy.deepcopy(prof["config"])
 
     base_dir = Path(download_dir) if download_dir is not None else get_download_dir()
     safe_sub = validate_safe_subdir(subdir)
@@ -808,7 +907,14 @@ def synthesize_runtime_config(
             pps.append(pp_entry)
     elif postprocess_mode == "inherit":
         site_map: dict[str, dict[str, Any]] = {}
-        if postprocess_site_configs:
+        if isinstance(site_profiles, dict):
+            for s_key, prof in site_profiles.items():
+                if not isinstance(prof, dict):
+                    continue
+                ncfg = _normalize_site_pp_cfg(prof.get("postprocess_config"))
+                if ncfg["enabled"]:
+                    site_map[str(s_key)] = ncfg
+        elif postprocess_site_configs:
             for site, cfg in postprocess_site_configs.items():
                 ncfg = _normalize_site_pp_cfg(cfg)
                 if ncfg["enabled"]:

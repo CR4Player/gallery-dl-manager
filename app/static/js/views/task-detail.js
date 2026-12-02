@@ -507,6 +507,9 @@ export async function renderTaskDetail(container, route, ctx) {
       extra_args: task.extra_args,
       use_archive: task.use_archive,
       archive_backfill: task.archive_backfill,
+      archive_name: task.archive_name || "",
+      archive_dedup_profiles: Array.isArray(task.archive_dedup_profiles) ? task.archive_dedup_profiles : [],
+      site_profiles: task.site_profiles || {},
       postprocess_mode: task.postprocess_mode,
       postprocess_date_field: task.postprocess_date_field,
       postprocess_command: task.postprocess_command,
@@ -718,16 +721,16 @@ export async function renderTaskDetail(container, route, ctx) {
     el(
       "section",
       { class: "fl-card stack" },
-      cardHead("目标与输入", { iconName: "link", subtitle: "支持直接链接或绑定 NAS /data/inputs/ 列表文件" }),
-      field("目标 URL", urlsIn, { hint: "每行一个链接，空行与 # 开头的行会被忽略" }),
-      field("NAS 列表文件", inputSel, { hint: "与上方目标 URL 可同时存在，运行时将合并执行 (-i)" })
+      cardHead("目标与输入", { iconName: "link", subtitle: "直接链接或 NAS 列表文件" }),
+      field("目标 URL", urlsIn, { hint: "每行一个链接，# 开头为注释" }),
+      field("NAS 列表文件", inputSel, { tooltip: "可与上方目标 URL 同时设置，运行时通过 -i 参数合并执行。" })
     ),
     el(
       "section",
       { class: "fl-card stack" },
       cardHead("高级下载选项", {
         iconName: "settings",
-        subtitle: "代理、Skip 策略、去重、文件名与 ExifTool 后处理",
+        subtitle: "凭据档案、网络命名覆盖与去重后处理",
       }),
       optCtrl.el
     ),

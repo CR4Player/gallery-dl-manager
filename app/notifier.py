@@ -11,10 +11,41 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.db import Database, utc_now_iso
+
+SUPPORTED_CHANNEL_TYPES = ("telegram", "feishu", "bark", "webhook")
+
+CHANNEL_TYPE_LABELS: dict[str, str] = {
+    "telegram": "Telegram Bot",
+    "feishu": "飞书 / Lark 群机器人",
+    "bark": "Bark (iOS)",
+    "webhook": "自定义 Webhook",
+}
+
+CHANNEL_TYPE_DEFAULTS: dict[str, dict[str, Any]] = {
+    "telegram": {
+        "bot_token": "",
+        "chat_id": "",
+        "api_base": "https://api.telegram.org",
+    },
+    "feishu": {
+        "webhook_url": "",
+        "secret": "",
+    },
+    "bark": {
+        "server_url": "https://api.day.app",
+        "device_key": "",
+        "group": "gallery-dl",
+    },
+    "webhook": {
+        "url": "",
+        "headers_json": "{}",
+    },
+}
 
 DEFAULT_NOTIFICATION_CONFIG: dict[str, Any] = {
     "enabled": False,
@@ -22,28 +53,11 @@ DEFAULT_NOTIFICATION_CONFIG: dict[str, Any] = {
     "notify_on_recovery": True,
     "cooldown_minutes": 60,
     "use_proxy": False,
-    "telegram": {
-        "enabled": False,
-        "bot_token": "",
-        "chat_id": "",
-        "api_base": "https://api.telegram.org",
-    },
-    "feishu": {
-        "enabled": False,
-        "webhook_url": "",
-        "secret": "",
-    },
-    "bark": {
-        "enabled": False,
-        "server_url": "https://api.day.app",
-        "device_key": "",
-        "group": "gallery-dl",
-    },
-    "webhook": {
-        "enabled": False,
-        "url": "",
-        "headers_json": "{}",
-    },
+    "channels": [],
+    "telegram": {"enabled": False, **CHANNEL_TYPE_DEFAULTS["telegram"]},
+    "feishu": {"enabled": False, **CHANNEL_TYPE_DEFAULTS["feishu"]},
+    "bark": {"enabled": False, **CHANNEL_TYPE_DEFAULTS["bark"]},
+    "webhook": {"enabled": False, **CHANNEL_TYPE_DEFAULTS["webhook"]},
 }
 
 
@@ -57,6 +71,97 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return out
 
 
+def _channel_has_data(ch_type: str, ch_cfg: dict[str, Any]) -> bool:
+    if not isinstance(ch_cfg, dict):
+        return False
+    if ch_cfg.get("enabled"):
+        return True
+    if ch_type == "telegram":
+        return bool(str(ch_cfg.get("bot_token", "")).strip() or str(ch_cfg.get("chat_id", "")).strip())
+    if ch_type == "feishu":
+        return bool(str(ch_cfg.get("webhook_url", "")).strip() or str(ch_cfg.get("secret", "")).strip())
+    if ch_type == "bark":
+        return bool(str(ch_cfg.get("device_key", "")).strip())
+    if ch_type == "webhook":
+        return bool(str(ch_cfg.get("url", "")).strip())
+    return False
+
+
+def _normalize_channel_item(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    ch_type = str(raw.get("type") or "").strip().lower()
+    if ch_type not in SUPPORTED_CHANNEL_TYPES:
+        return None
+    defaults = CHANNEL_TYPE_DEFAULTS[ch_type]
+    raw_sub = raw.get("config") if isinstance(raw.get("config"), dict) else raw
+    merged_sub = {k: (str(raw_sub.get(k)) if raw_sub.get(k) is not None else defaults[k]) for k in defaults}
+    ch_id = str(raw.get("id") or "").strip() or f"ch_{uuid.uuid4().hex[:8]}"
+    ch_name = str(raw.get("name") or "").strip() or CHANNEL_TYPE_LABELS[ch_type]
+    return {
+        "id": ch_id,
+        "type": ch_type,
+        "name": ch_name,
+        "enabled": bool(raw.get("enabled", True)),
+        "config": merged_sub,
+    }
+
+
+def normalize_notification_config(raw_cfg: dict[str, Any] | None) -> dict[str, Any]:
+    """Normalize notification config to canonical `channels` list while keeping legacy keys synced."""
+    src = raw_cfg if isinstance(raw_cfg, dict) else {}
+    out: dict[str, Any] = {
+        "enabled": bool(src.get("enabled", DEFAULT_NOTIFICATION_CONFIG["enabled"])),
+        "notify_on": [
+            str(x) for x in (src.get("notify_on") if isinstance(src.get("notify_on"), list) else DEFAULT_NOTIFICATION_CONFIG["notify_on"])
+            if str(x)
+        ],
+        "notify_on_recovery": bool(src.get("notify_on_recovery", DEFAULT_NOTIFICATION_CONFIG["notify_on_recovery"])),
+        "cooldown_minutes": max(0, min(10080, int(src.get("cooldown_minutes", DEFAULT_NOTIFICATION_CONFIG["cooldown_minutes"]) or 0))),
+        "use_proxy": bool(src.get("use_proxy", DEFAULT_NOTIFICATION_CONFIG["use_proxy"])),
+        "channels": [],
+    }
+
+    channels: list[dict[str, Any]] = []
+    if isinstance(src.get("channels"), list):
+        seen_ids: set[str] = set()
+        for entry in src["channels"]:
+            item = _normalize_channel_item(entry)
+            if not item:
+                continue
+            if item["id"] in seen_ids:
+                item["id"] = f"ch_{uuid.uuid4().hex[:8]}"
+            seen_ids.add(item["id"])
+            channels.append(item)
+    else:
+        for ch_type in SUPPORTED_CHANNEL_TYPES:
+            legacy_cfg = src.get(ch_type)
+            if isinstance(legacy_cfg, dict) and _channel_has_data(ch_type, legacy_cfg):
+                defaults = CHANNEL_TYPE_DEFAULTS[ch_type]
+                channels.append({
+                    "id": f"legacy_{ch_type}",
+                    "type": ch_type,
+                    "name": CHANNEL_TYPE_LABELS[ch_type],
+                    "enabled": bool(legacy_cfg.get("enabled", False)),
+                    "config": {
+                        k: (str(legacy_cfg.get(k)) if legacy_cfg.get(k) is not None else defaults[k])
+                        for k in defaults
+                    },
+                })
+
+    out["channels"] = channels
+
+    # Keep legacy top-level dicts synchronized for compatibility
+    for ch_type in SUPPORTED_CHANNEL_TYPES:
+        first = next((c for c in channels if c["type"] == ch_type), None)
+        if first:
+            out[ch_type] = {"enabled": bool(first["enabled"]), **copy.deepcopy(first["config"])}
+        else:
+            out[ch_type] = {"enabled": False, **copy.deepcopy(CHANNEL_TYPE_DEFAULTS[ch_type])}
+
+    return out
+
+
 def load_notification_config(db: Database) -> dict[str, Any]:
     raw = db.get_setting("notification_config_json")
     if not raw:
@@ -64,15 +169,14 @@ def load_notification_config(db: Database) -> dict[str, Any]:
     try:
         parsed = json.loads(raw)
         if isinstance(parsed, dict):
-            return _deep_merge(DEFAULT_NOTIFICATION_CONFIG, parsed)
+            return normalize_notification_config(parsed)
     except json.JSONDecodeError:
         pass
     return copy.deepcopy(DEFAULT_NOTIFICATION_CONFIG)
 
 
 def save_notification_config(db: Database, cfg: dict[str, Any]) -> dict[str, Any]:
-    merged = _deep_merge(DEFAULT_NOTIFICATION_CONFIG, cfg)
-    merged["cooldown_minutes"] = max(0, min(10080, int(merged.get("cooldown_minutes", 60))))
+    merged = normalize_notification_config(cfg)
     db.set_setting("notification_config_json", json.dumps(merged, ensure_ascii=False))
     return merged
 
@@ -113,20 +217,34 @@ def _http_post_json(
         return False, str(exc)
 
 
+def _format_log_channel(item: dict[str, Any]) -> str:
+    ch_type = str(item.get("type") or "")
+    ch_name = str(item.get("name") or "").strip()
+    if ch_name and ch_name != CHANNEL_TYPE_LABELS.get(ch_type, ch_type):
+        return f"{ch_type} ({ch_name})"
+    return ch_type
+
+
 def dispatch_channel(
-    channel: str,
-    cfg: dict[str, Any],
+    channel: str | dict[str, Any],
+    cfg: dict[str, Any] | None = None,
     *,
     title: str,
     message: str,
     event_meta: dict[str, Any],
     proxy_url: str = "",
 ) -> tuple[bool, str]:
-    if channel == "telegram":
-        tg = cfg.get("telegram", {})
-        token = str(tg.get("bot_token", "")).strip()
-        chat_id = str(tg.get("chat_id", "")).strip()
-        api_base = str(tg.get("api_base", "https://api.telegram.org")).strip().rstrip("/")
+    if isinstance(channel, dict):
+        ch_type = str(channel.get("type") or "").strip().lower()
+        ch_cfg = channel.get("config") if isinstance(channel.get("config"), dict) else channel
+    else:
+        ch_type = str(channel or "").strip().lower()
+        ch_cfg = (cfg or {}).get(ch_type, {})
+
+    if ch_type == "telegram":
+        token = str(ch_cfg.get("bot_token", "")).strip()
+        chat_id = str(ch_cfg.get("chat_id", "")).strip()
+        api_base = str(ch_cfg.get("api_base", "https://api.telegram.org")).strip().rstrip("/")
         if not token or not chat_id:
             return False, "Telegram bot_token 或 chat_id 为空"
         url = f"{api_base}/bot{token}/sendMessage"
@@ -136,10 +254,9 @@ def dispatch_channel(
             proxy_url=proxy_url,
         )
 
-    if channel == "feishu":
-        fs = cfg.get("feishu", {})
-        webhook_url = str(fs.get("webhook_url", "")).strip()
-        secret = str(fs.get("secret", "")).strip()
+    if ch_type == "feishu":
+        webhook_url = str(ch_cfg.get("webhook_url", "")).strip()
+        secret = str(ch_cfg.get("secret", "")).strip()
         if not webhook_url:
             return False, "飞书 Webhook URL 为空"
         payload: dict[str, Any] = {
@@ -152,11 +269,10 @@ def dispatch_channel(
             payload["sign"] = compute_feishu_sign(secret, ts)
         return _http_post_json(webhook_url, payload, proxy_url=proxy_url)
 
-    if channel == "bark":
-        bk = cfg.get("bark", {})
-        server = str(bk.get("server_url", "https://api.day.app")).strip().rstrip("/")
-        key = str(bk.get("device_key", "")).strip()
-        group = str(bk.get("group", "gallery-dl")).strip()
+    if ch_type == "bark":
+        server = str(ch_cfg.get("server_url", "https://api.day.app")).strip().rstrip("/")
+        key = str(ch_cfg.get("device_key", "")).strip()
+        group = str(ch_cfg.get("group", "gallery-dl")).strip()
         if not key:
             return False, "Bark device_key 为空"
         url = f"{server}/push"
@@ -166,13 +282,12 @@ def dispatch_channel(
             proxy_url=proxy_url,
         )
 
-    if channel == "webhook":
-        wh = cfg.get("webhook", {})
-        url = str(wh.get("url", "")).strip()
+    if ch_type == "webhook":
+        url = str(ch_cfg.get("url", "")).strip()
         if not url:
             return False, "Webhook URL 为空"
         custom_headers: dict[str, str] = {}
-        raw_h = str(wh.get("headers_json", "{}") or "{}").strip()
+        raw_h = str(ch_cfg.get("headers_json", "{}") or "{}").strip()
         try:
             parsed_h = json.loads(raw_h)
             if isinstance(parsed_h, dict):
@@ -182,7 +297,7 @@ def dispatch_channel(
         payload = {"title": title, "message": message, **event_meta}
         return _http_post_json(url, payload, headers=custom_headers, proxy_url=proxy_url)
 
-    return False, f"未知通道: {channel}"
+    return False, f"未知通道: {ch_type}"
 
 
 def _cooldown_active(db: Database, dedup_key: str, cooldown_minutes: int) -> bool:
@@ -207,11 +322,38 @@ def send_test_notification(
     cfg: dict[str, Any],
     channel: str | None = None,
     global_proxy: str = "",
+    *,
+    channel_id: str | None = None,
 ) -> dict[str, Any]:
-    proxy = global_proxy if cfg.get("use_proxy") else ""
-    targets = [channel] if channel else [
-        c for c in ("telegram", "feishu", "bark", "webhook") if cfg.get(c, {}).get("enabled")
-    ]
+    norm_cfg = normalize_notification_config(cfg)
+    proxy = global_proxy if norm_cfg.get("use_proxy") else ""
+    channels_list: list[dict[str, Any]] = norm_cfg.get("channels") or []
+
+    targets: list[dict[str, Any]] = []
+    if channel_id:
+        found = next((c for c in channels_list if c["id"] == channel_id), None)
+        if not found:
+            return {"ok": False, "results": [{"id": channel_id, "channel": "unknown", "ok": False, "detail": "未找到对应的通知渠道"}]}
+        targets = [found]
+    elif channel:
+        found = next((c for c in channels_list if c["id"] == channel), None)
+        if not found:
+            found = next((c for c in channels_list if c["type"] == channel), None)
+        if found:
+            targets = [found]
+        elif channel in SUPPORTED_CHANNEL_TYPES:
+            targets = [{
+                "id": f"legacy_{channel}",
+                "type": channel,
+                "name": CHANNEL_TYPE_LABELS[channel],
+                "enabled": True,
+                "config": norm_cfg.get(channel, {}),
+            }]
+        else:
+            return {"ok": False, "results": [{"channel": str(channel), "ok": False, "detail": f"未知通道: {channel}"}]}
+    else:
+        targets = [c for c in channels_list if c.get("enabled")]
+
     if not targets:
         return {"ok": False, "results": [{"channel": "none", "ok": False, "detail": "未启用任何通知通道"}]}
 
@@ -220,17 +362,24 @@ def send_test_notification(
     for ch in targets:
         ok, detail = dispatch_channel(
             ch,
-            cfg,
+            norm_cfg,
             title="[gallery-dl-manager] 测试通知",
-            message=f"这是一条测试推送，说明 {ch} 通道配置正常。\n时间：{datetime.now().astimezone():%Y-%m-%d %H:%M:%S %Z}",
+            message=f"这是一条测试推送，说明 {ch['name']} 通道配置正常。\n时间：{datetime.now().astimezone():%Y-%m-%d %H:%M:%S %Z}",
             event_meta={"event": "test", "timestamp": now},
             proxy_url=proxy,
         )
-        results.append({"channel": ch, "ok": ok, "detail": detail})
+        results.append({
+            "id": ch["id"],
+            "channel": ch["type"],
+            "name": ch["name"],
+            "ok": ok,
+            "detail": detail,
+        })
+        log_ch = _format_log_channel(ch)
         with db.session() as conn:
             conn.execute(
                 "INSERT INTO notification_logs (run_id, channel, status, detail, created_at) VALUES (NULL, ?, ?, ?, ?)",
-                (ch, "sent" if ok else "failed", detail, now),
+                (log_ch, "sent" if ok else "failed", detail, now),
             )
     return {"ok": all(r["ok"] for r in results), "results": results}
 
@@ -272,9 +421,7 @@ def notify_run_finished(
     else:
         dedup_key = f"{dedup_scope}:recovery"
 
-    enabled_channels = [
-        ch for ch in ("telegram", "feishu", "bark", "webhook") if cfg.get(ch, {}).get("enabled")
-    ]
+    enabled_channels = [ch for ch in (cfg.get("channels") or []) if ch.get("enabled")]
     if not enabled_channels:
         return []
 
@@ -318,11 +465,18 @@ def notify_run_finished(
             ch, cfg, title=title, message=body, event_meta=meta, proxy_url=proxy
         )
         any_ok = any_ok or ok
-        results.append({"channel": ch, "ok": ok, "detail": detail})
+        results.append({
+            "id": ch["id"],
+            "channel": ch["type"],
+            "name": ch["name"],
+            "ok": ok,
+            "detail": detail,
+        })
+        log_ch = _format_log_channel(ch)
         with db.session() as conn:
             conn.execute(
                 "INSERT INTO notification_logs (run_id, channel, status, detail, created_at) VALUES (?, ?, ?, ?, ?)",
-                (run_id, ch, "sent" if ok else "failed", detail, now),
+                (run_id, log_ch, "sent" if ok else "failed", detail, now),
             )
 
     if any_ok and not is_recovery:

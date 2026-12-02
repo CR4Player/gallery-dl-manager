@@ -52,11 +52,26 @@ from app.config_manager import (
     save_site_icon_configs,
     summarize_sites,
     synthesize_runtime_config,
+    validate_archive_name,
     validate_input_filename,
     validate_safe_subdir,
 )
 from app.db import Database, get_data_dir, utc_now_iso
 from app.runner import DEFAULT_LOG_TAIL_LINES, MAX_LOG_TAIL_LINES, TaskManager, tail_log_lines
+from app.site_profiles import (
+    create_site_profile,
+    delete_site_profile,
+    ensure_site_profiles_migrated,
+    get_default_site_profile,
+    get_site_profile,
+    list_site_profiles,
+    parse_dedup_profile_ids,
+    parse_site_profiles_map,
+    sync_all_legacy_sites_to_profiles,
+    sync_legacy_site_to_default_profile,
+    update_site_profile,
+)
+from app.site_schema import get_site_schema, list_site_schemas
 from app.version import get_versions
 
 mimetypes.add_type("application/javascript", ".js")
@@ -117,6 +132,7 @@ def _task_row_to_dict(row: Any) -> dict[str, Any]:
         if pp_mode == "disabled"
         else {"mode": "inherit", "exec_command": "按站点配置分别执行", "exiftool_image_cmd": "", "exiftool_video_cmd": ""}
     )
+    tkeys = row.keys()
     return {
         "id": row["id"],
         "name": row["name"],
@@ -130,10 +146,13 @@ def _task_row_to_dict(row: Any) -> dict[str, Any]:
         "subdir": row["subdir"],
         "skip_mode": row["skip_mode"],
         "extra_args": row["extra_args"],
-        "filename_format": row["filename_format"] if "filename_format" in row.keys() else "",
-        "input_file": row["input_file"] if "input_file" in row.keys() else "",
+        "filename_format": row["filename_format"] if "filename_format" in tkeys else "",
+        "input_file": row["input_file"] if "input_file" in tkeys else "",
+        "site_profiles": parse_site_profiles_map(row["site_profiles_json"]) if "site_profiles_json" in tkeys else {},
+        "archive_name": row["archive_name"] if "archive_name" in tkeys else "",
+        "archive_dedup_profiles": parse_dedup_profile_ids(row["archive_dedup_profiles_json"]) if "archive_dedup_profiles_json" in tkeys else [],
         "use_archive": bool(row["use_archive"]),
-        "archive_backfill": bool(row["archive_backfill"]) if "archive_backfill" in row.keys() else False,
+        "archive_backfill": bool(row["archive_backfill"]) if "archive_backfill" in tkeys else False,
         "postprocess_mode": pp_mode,
         "postprocess_date_field": pp_date,
         "postprocess_command": pp_cmd,
@@ -184,6 +203,8 @@ def create_app(db: Database | None = None) -> Starlette:
         database.init_schema()
         get_inputs_dir()
         import_legacy_if_needed(database)
+        ensure_site_profiles_migrated(database)
+        twitter_likes.ensure_twitter_likes_migrated(database)
         setup_token = auth.ensure_initialized()
         if setup_token:
             auth.print_setup_banner(setup_token)
@@ -539,6 +560,9 @@ def create_app(db: Database | None = None) -> Starlette:
                 extra_args=str(body.get("extra_args", "")),
                 use_archive=bool(body.get("use_archive", False)),
                 archive_backfill=bool(body.get("archive_backfill", False)),
+                archive_name=str(body.get("archive_name", "")).strip(),
+                archive_dedup_profiles=parse_dedup_profile_ids(body.get("archive_dedup_profiles")),
+                site_profiles=parse_site_profiles_map(body.get("site_profiles")),
                 postprocess_mode=pp_mode,
                 postprocess_date_field=pp_date,
                 postprocess_command=pp_cmd,
@@ -553,7 +577,11 @@ def create_app(db: Database | None = None) -> Starlette:
         if err := _guard_api(request):
             return err
         conf = load_global_config(database)
-        known_sites = list((conf.get("extractor") or {}).keys()) if isinstance(conf.get("extractor"), dict) else []
+        profiles = list_site_profiles(database)
+        known_sites = sorted(
+            {k for k in ((conf.get("extractor") or {}).keys() if isinstance(conf.get("extractor"), dict) else [])}
+            | {p["site"] for p in profiles}
+        )
         recent_map = insights.fetch_tasks_recent_statuses(database, limit_per_task=10)
         with database.session() as conn:
             rows = conn.execute("SELECT * FROM tasks ORDER BY id ASC").fetchall()
@@ -574,7 +602,11 @@ def create_app(db: Database | None = None) -> Starlette:
         if not row:
             return JSONResponse({"error": "任务不存在"}, status_code=404)
         conf = load_global_config(database)
-        known_sites = list((conf.get("extractor") or {}).keys()) if isinstance(conf.get("extractor"), dict) else []
+        profiles = list_site_profiles(database)
+        known_sites = sorted(
+            {k for k in ((conf.get("extractor") or {}).keys() if isinstance(conf.get("extractor"), dict) else [])}
+            | {p["site"] for p in profiles}
+        )
         detail = insights.compute_task_detail(database, row, known_sites=known_sites)
         task_dict = _task_row_to_dict(row)
         task_dict["sites"] = detail["sites"]
@@ -606,6 +638,9 @@ def create_app(db: Database | None = None) -> Starlette:
                 raise ValueError("请填写至少一个 URL 或选择一个输入文件")
             cron_expr = cron_mod.validate_cron(str(body.get("cron_expr", "0 */6 * * *")))
             subdir = validate_safe_subdir(str(body.get("subdir", "")))
+            archive_name = validate_archive_name(str(body.get("archive_name", "")))
+            archive_dedup_ids = parse_dedup_profile_ids(body.get("archive_dedup_profiles"))
+            site_profiles_map = parse_site_profiles_map(body.get("site_profiles"))
             pp_mode = str(body.get("postprocess_mode", "inherit"))
             pp_date = str(body.get("postprocess_date_field", "")).strip()
             pp_cmd = str(body.get("postprocess_command", "")).strip()
@@ -620,10 +655,11 @@ def create_app(db: Database | None = None) -> Starlette:
                 """
                 INSERT INTO tasks (
                     name, urls_json, enabled, cron_expr, proxy_mode, proxy_url,
-                    subdir, skip_mode, extra_args, filename_format, input_file, use_archive, archive_backfill,
+                    subdir, skip_mode, extra_args, filename_format, input_file,
+                    site_profiles_json, archive_name, archive_dedup_profiles_json, use_archive, archive_backfill,
                     postprocess_mode, postprocess_date_field, postprocess_command,
                     notes, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     name,
@@ -637,6 +673,9 @@ def create_app(db: Database | None = None) -> Starlette:
                     str(body.get("extra_args", "")).strip(),
                     str(body.get("filename_format", "")).strip(),
                     input_file,
+                    json.dumps(site_profiles_map, ensure_ascii=False),
+                    archive_name,
+                    json.dumps(archive_dedup_ids),
                     1 if body.get("use_archive", False) else 0,
                     1 if (body.get("use_archive", False) and body.get("archive_backfill", False)) else 0,
                     pp_mode,
@@ -672,6 +711,9 @@ def create_app(db: Database | None = None) -> Starlette:
                 raise ValueError("请填写至少一个 URL 或选择一个输入文件")
             cron_expr = cron_mod.validate_cron(str(body.get("cron_expr", "0 */6 * * *")))
             subdir = validate_safe_subdir(str(body.get("subdir", "")))
+            archive_name = validate_archive_name(str(body.get("archive_name", "")))
+            archive_dedup_ids = parse_dedup_profile_ids(body.get("archive_dedup_profiles"))
+            site_profiles_map = parse_site_profiles_map(body.get("site_profiles"))
             pp_mode = str(body.get("postprocess_mode", "inherit"))
             pp_date = str(body.get("postprocess_date_field", "")).strip()
             pp_cmd = str(body.get("postprocess_command", "")).strip()
@@ -685,7 +727,8 @@ def create_app(db: Database | None = None) -> Starlette:
                 """
                 UPDATE tasks
                 SET name = ?, urls_json = ?, enabled = ?, cron_expr = ?, proxy_mode = ?, proxy_url = ?,
-                    subdir = ?, skip_mode = ?, extra_args = ?, filename_format = ?, input_file = ?, use_archive = ?, archive_backfill = ?,
+                    subdir = ?, skip_mode = ?, extra_args = ?, filename_format = ?, input_file = ?,
+                    site_profiles_json = ?, archive_name = ?, archive_dedup_profiles_json = ?, use_archive = ?, archive_backfill = ?,
                     postprocess_mode = ?, postprocess_date_field = ?, postprocess_command = ?,
                     notes = ?, updated_at = ?
                 WHERE id = ?
@@ -702,6 +745,9 @@ def create_app(db: Database | None = None) -> Starlette:
                     str(body.get("extra_args", "")).strip(),
                     str(body.get("filename_format", "")).strip(),
                     input_file,
+                    json.dumps(site_profiles_map, ensure_ascii=False),
+                    archive_name,
+                    json.dumps(archive_dedup_ids),
                     1 if body.get("use_archive", False) else 0,
                     1 if (body.get("use_archive", False) and body.get("archive_backfill", False)) else 0,
                     pp_mode,
@@ -1009,6 +1055,9 @@ def create_app(db: Database | None = None) -> Starlette:
                 extra_args=str(opts.get("extra_args", "")),
                 use_archive=bool(opts.get("use_archive", False)),
                 archive_backfill=bool(opts.get("archive_backfill", False)),
+                archive_name=str(opts.get("archive_name", "")),
+                archive_dedup_profiles=parse_dedup_profile_ids(opts.get("archive_dedup_profiles")),
+                site_profiles=parse_site_profiles_map(opts.get("site_profiles")),
                 postprocess_mode=str(opts.get("postprocess_mode", "inherit")),
                 postprocess_date_field=str(opts.get("postprocess_date_field", "")),
                 postprocess_command=str(opts.get("postprocess_command", "")),
@@ -1022,6 +1071,7 @@ def create_app(db: Database | None = None) -> Starlette:
     async def api_config_overview(request: Request) -> Response:
         if err := _guard_api(request):
             return err
+        ensure_site_profiles_migrated(database)
         settings = get_app_settings(database)
         conf = load_global_config(database)
         sites = summarize_sites(
@@ -1044,6 +1094,7 @@ def create_app(db: Database | None = None) -> Starlette:
                     "mtime": downloader.get("mtime", False),
                 },
                 "default_skip": extractor.get("skip", "abort:7"),
+                "default_filename": extractor.get("filename", ""),
                 "sites": sites,
                 "snapshots": [dict(s) for s in snaps],
             }
@@ -1089,6 +1140,12 @@ def create_app(db: Database | None = None) -> Starlette:
                 extractor["skip"] = raw_skip
             else:
                 extractor.pop("skip", None)
+        if "default_filename" in body:
+            raw_fn = str(body.get("default_filename", "")).strip()
+            if raw_fn:
+                extractor["filename"] = raw_fn
+            else:
+                extractor.pop("filename", None)
         downloader = conf.setdefault("downloader", {})
         if "retries" in body:
             downloader["retries"] = max(0, min(20, int(body["retries"])))
@@ -1119,80 +1176,112 @@ def create_app(db: Database | None = None) -> Starlette:
         except Exception as exc:
             return JSONResponse({"ok": False, "detail": redact_text(str(exc), [proxy_url])})
 
-    async def api_config_site_get(request: Request) -> Response:
-        if err := _guard_api(request):
-            return err
-        site = request.path_params["site"].strip()
-        conf = load_global_config(database)
-        settings = get_app_settings(database)
-        site_cfg = conf.get("extractor", {}).get(site, {})
-        if not isinstance(site_cfg, dict):
-            site_cfg = {}
-        pp_map = settings.get("postprocess_site_configs", {})
-        pp_cfg = pp_map.get(
-            site,
+    def _build_site_profile_detail(prof: dict[str, Any] | None, site_key: str) -> dict[str, Any]:
+        clean_site = site_key.strip().lower()
+        schema = get_site_schema(clean_site)
+        siblings = [
             {
-                "enabled": site in settings["postprocess_default_sites"],
-                "mode": "builtin",
-                "date_template": DEFAULT_DATE_TEMPLATE,
-                "extra_args": "",
-                "custom_command": "",
-            },
-        )
-        pp_preview = (
-            describe_postprocess_preview(
-                mode=pp_cfg["mode"],
-                date_template=pp_cfg["date_template"],
-                extra_args=pp_cfg["extra_args"],
-                custom_command=pp_cfg["custom_command"],
+                "id": p["id"],
+                "name": p["name"],
+                "is_default": p["is_default"],
+                "has_credentials": p["has_credentials"],
+            }
+            for p in list_site_profiles(database, site=clean_site)
+        ]
+        if prof is None:
+            settings = get_app_settings(database)
+            pp_map = settings.get("postprocess_site_configs", {})
+            pp_cfg = pp_map.get(
+                clean_site,
+                {
+                    "enabled": clean_site in settings["postprocess_default_sites"],
+                    "mode": "builtin",
+                    "date_template": DEFAULT_DATE_TEMPLATE,
+                    "extra_args": "",
+                    "custom_command": "",
+                },
             )
-            if pp_cfg.get("enabled")
-            else describe_postprocess_preview(mode="disabled")
-        )
-        icon_cfg = get_site_icon_configs(database).get(site)
-        return JSONResponse(
-            {
-                "site": site,
-                "username": site_cfg.get("username", ""),
-                "has_password": bool(site_cfg.get("password")),
-                "has_api_key": bool(site_cfg.get("api-key")),
-                "user_id": site_cfg.get("user-id", ""),
-                "browser": site_cfg.get("browser", ""),
-                "user_agent": site_cfg.get("user-agent", ""),
-                "filename": site_cfg.get("filename", ""),
-                "skip": site_cfg.get("skip", ""),
-                "cookie_keys": list((site_cfg.get("cookies") or {}).keys()) if isinstance(site_cfg.get("cookies"), dict) else [],
+            pp_preview = (
+                describe_postprocess_preview(
+                    mode=pp_cfg["mode"],
+                    date_template=pp_cfg["date_template"],
+                    extra_args=pp_cfg["extra_args"],
+                    custom_command=pp_cfg["custom_command"],
+                )
+                if pp_cfg.get("enabled")
+                else describe_postprocess_preview(mode="disabled")
+            )
+            return {
+                "id": None,
+                "site": clean_site,
+                "name": "默认档案",
+                "is_default": True,
+                "configured": False,
+                "username": "",
+                "has_password": False,
+                "has_api_key": False,
+                "has_refresh_token": False,
+                "user_id": "",
+                "browser": "",
+                "user_agent": "",
+                "filename": "",
+                "skip": "",
+                "archive_name": "",
+                "effective_archive_name": "archive.sqlite3",
+                "account_id": "",
+                "account_handle": "",
+                "notes": "",
+                "cookie_keys": [],
+                "site_options": {},
+                "extra_config": {},
                 "postprocess_enabled": bool(pp_cfg.get("enabled")),
                 "postprocess_config": pp_cfg,
                 "postprocess_preview": pp_preview,
-                "icon_config": icon_cfg,
+                "icon_config": get_site_icon_configs(database).get(clean_site),
+                "schema": schema,
+                "sibling_profiles": siblings,
             }
-        )
 
-    async def api_config_site_put(request: Request) -> Response:
-        if err := _guard_api(request):
-            return err
-        site = request.path_params["site"].strip()
-        if not site:
-            return JSONResponse({"error": "站点名不能为空"}, status_code=400)
-        body = await request.json()
+        return {
+            "id": prof["id"],
+            "site": prof["site"],
+            "name": prof["name"],
+            "is_default": prof["is_default"],
+            "configured": True,
+            "username": prof["username"],
+            "has_password": prof["has_password"],
+            "has_api_key": prof["has_api_key"],
+            "has_refresh_token": prof["has_refresh_token"],
+            "user_id": prof["user_id"],
+            "browser": prof["browser"],
+            "user_agent": prof["user_agent"],
+            "filename": prof["filename"],
+            "skip": prof["skip"],
+            "archive_name": prof["archive_name"],
+            "effective_archive_name": prof["effective_archive_name"],
+            "account_id": prof["account_id"],
+            "account_handle": prof["account_handle"],
+            "notes": prof["notes"],
+            "cookie_keys": prof["cookie_keys"],
+            "site_options": prof["site_options"],
+            "extra_config": prof["extra_config"],
+            "postprocess_enabled": prof["postprocess_enabled"],
+            "postprocess_config": prof["postprocess_config"],
+            "postprocess_preview": prof["postprocess_preview"],
+            "icon_config": prof["icon_config"],
+            "schema": prof["schema"],
+            "sibling_profiles": siblings,
+        }
 
-        pp_enabled = bool(body.get("postprocess_enabled", False))
-        pp_type = str(body.get("postprocess_type", "builtin"))
-        if pp_type not in ("builtin", "custom"):
-            pp_type = "builtin"
-        pp_date = str(body.get("postprocess_date_field", DEFAULT_DATE_TEMPLATE)).strip() or DEFAULT_DATE_TEMPLATE
-        pp_extra = str(body.get("postprocess_extra_args", "")).strip()
-        pp_cmd = str(body.get("postprocess_command", "")).strip()
-        if pp_enabled:
-            try:
-                build_postprocessor_spec(mode=pp_type, date_template=pp_date, extra_args=pp_extra, custom_command=pp_cmd)
-            except ValueError as exc:
-                return JSONResponse({"error": str(exc)}, status_code=400)
-
-        conf = load_global_config(database)
-        extractor = conf.setdefault("extractor", {})
-        site_cfg = copy.deepcopy(extractor.get(site) if isinstance(extractor.get(site), dict) else {})
+    def _merge_profile_payload(
+        site: str,
+        base_cfg: dict[str, Any],
+        cur_pp: dict[str, Any],
+        cur_ic: Any,
+        body: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any], Any, str]:
+        site_cfg = copy.deepcopy(base_cfg)
+        schema = get_site_schema(site)
 
         for body_key, conf_key in (
             ("username", "username"),
@@ -1209,87 +1298,285 @@ def create_app(db: Database | None = None) -> Starlette:
                 else:
                     site_cfg.pop(conf_key, None)
 
-        if str(body.get("password", "")).strip():
-            site_cfg["password"] = str(body["password"]).strip()
-        elif body.get("clear_password"):
-            site_cfg.pop("password", None)
-
-        if str(body.get("api_key", "")).strip():
-            site_cfg["api-key"] = str(body["api_key"]).strip()
-        elif body.get("clear_api_key"):
-            site_cfg.pop("api-key", None)
+        for body_key, clear_key, conf_key in (
+            ("password", "clear_password", "password"),
+            ("api_key", "clear_api_key", "api-key"),
+            ("refresh_token", "clear_refresh_token", "refresh-token"),
+        ):
+            if str(body.get(body_key, "")).strip():
+                site_cfg[conf_key] = str(body[body_key]).strip()
+            elif body.get(clear_key):
+                site_cfg.pop(conf_key, None)
 
         cookies_raw = str(body.get("cookies_input", "")).strip()
         if body.get("clear_cookies"):
             site_cfg.pop("cookies", None)
         elif cookies_raw:
-            try:
-                parsed_cookies = parse_cookies_input(cookies_raw)
-            except ValueError as exc:
-                return JSONResponse({"error": str(exc)}, status_code=400)
+            parsed_cookies = parse_cookies_input(cookies_raw)
             site_cfg["cookies"] = parsed_cookies
 
-        extractor[site] = site_cfg
-        save_global_config(database, conf, note=f"更新站点 {site} 配置")
+        if "site_options" in body:
+            raw_opts = body.get("site_options")
+            if raw_opts is None:
+                raw_opts = {}
+            if not isinstance(raw_opts, dict):
+                raise ValueError("site_options 必须是 JSON 对象")
+            opt_meta = {o["key"]: o for o in schema["site_options"]}
+            for ok_key, meta in opt_meta.items():
+                if ok_key not in raw_opts:
+                    continue
+                val = raw_opts[ok_key]
+                if val is None or (isinstance(val, str) and not val.strip()):
+                    site_cfg.pop(ok_key, None)
+                elif meta["type"] == "bool":
+                    if isinstance(val, bool):
+                        site_cfg[ok_key] = val
+                    else:
+                        sv = str(val).strip().lower()
+                        if sv in ("true", "1", "yes"):
+                            site_cfg[ok_key] = True
+                        elif sv in ("false", "0", "no"):
+                            site_cfg[ok_key] = False
+                        else:
+                            site_cfg.pop(ok_key, None)
+                else:
+                    site_cfg[ok_key] = val.strip() if isinstance(val, str) else val
 
+        if "extra_config" in body:
+            raw_extra = body.get("extra_config")
+            if isinstance(raw_extra, str):
+                stripped = raw_extra.strip()
+                parsed_extra = json.loads(stripped) if stripped else {}
+            elif raw_extra is None:
+                parsed_extra = {}
+            else:
+                parsed_extra = raw_extra
+            if not isinstance(parsed_extra, dict):
+                raise ValueError("额外 Extractor JSON 参数必须是 JSON 对象")
+            reserved = set(schema["known_keys"]) | {"cookies"}
+            for k in list(site_cfg.keys()):
+                if k not in reserved:
+                    site_cfg.pop(k, None)
+            for k, v in parsed_extra.items():
+                sk = str(k).strip()
+                if sk and sk not in reserved:
+                    site_cfg[sk] = v
+
+        next_pp = copy.deepcopy(cur_pp)
         if "postprocess_enabled" in body or "postprocess_type" in body:
-            settings = get_app_settings(database)
-            site_cfgs = get_postprocess_site_configs(database, settings["postprocess_default_sites"])
-            site_cfgs[site] = {
+            pp_enabled = bool(body.get("postprocess_enabled", False))
+            pp_type = str(body.get("postprocess_type", "builtin"))
+            if pp_type not in ("builtin", "custom"):
+                pp_type = "builtin"
+            pp_date = str(body.get("postprocess_date_field", DEFAULT_DATE_TEMPLATE)).strip() or DEFAULT_DATE_TEMPLATE
+            pp_extra = str(body.get("postprocess_extra_args", "")).strip()
+            pp_cmd = str(body.get("postprocess_command", "")).strip()
+            if pp_enabled:
+                build_postprocessor_spec(mode=pp_type, date_template=pp_date, extra_args=pp_extra, custom_command=pp_cmd)
+            next_pp = {
                 "enabled": pp_enabled,
                 "mode": pp_type,
                 "date_template": pp_date,
                 "extra_args": pp_extra,
                 "custom_command": pp_cmd,
             }
-            save_postprocess_site_configs(database, site_cfgs)
 
+        next_ic = cur_ic
         if "icon_config" in body:
-            icon_cfgs = get_site_icon_configs(database)
-            prev_cfg = icon_cfgs.get(site)
-            prev_file = prev_cfg.get("file", "") if isinstance(prev_cfg, dict) else ""
             raw_ic = body.get("icon_config")
             if raw_ic is None:
-                icon_cfgs.pop(site, None)
-                if prev_file:
-                    delete_site_icon_file(prev_file)
+                next_ic = None
             else:
                 if not isinstance(raw_ic, dict):
-                    return JSONResponse({"error": "icon_config 格式无效"}, status_code=400)
+                    raise ValueError("icon_config 格式无效")
                 ic_prov = str(raw_ic.get("provider", "auto") or "auto").strip().lower()
                 ic_var = str(raw_ic.get("variant", "auto") or "auto").strip().lower()
                 ic_slug = str(raw_ic.get("slug", "") or "").strip().lower()
                 if ic_prov not in VALID_ICON_PROVIDERS:
-                    return JSONResponse({"error": f"不支持的图标提供商: {ic_prov}"}, status_code=400)
+                    raise ValueError(f"不支持的图标提供商: {ic_prov}")
                 if ic_var not in VALID_ICON_VARIANTS:
-                    return JSONResponse({"error": f"不支持的图标色调版本: {ic_var}"}, status_code=400)
+                    raise ValueError(f"不支持的图标色调版本: {ic_var}")
                 if ic_prov == "auto" and not ic_slug and ic_var in ("auto", "normal"):
-                    icon_cfgs.pop(site, None)
-                    if prev_file:
-                        delete_site_icon_file(prev_file)
+                    next_ic = None
                 elif ic_prov == "upload":
+                    prev_file = cur_ic.get("file", "") if isinstance(cur_ic, dict) else ""
                     file_val = str(raw_ic.get("file") or prev_file or "").strip()
                     if not file_val:
-                        return JSONResponse({"error": "缺少已上传图标文件，请先上传图标"}, status_code=400)
-                    icon_cfgs[site] = {
-                        "provider": "upload",
-                        "slug": "",
-                        "variant": "normal",
-                        "file": file_val,
-                    }
+                        raise ValueError("缺少已上传图标文件，请先上传图标")
+                    next_ic = {"provider": "upload", "slug": "", "variant": "normal", "file": file_val}
                 else:
-                    if prev_file:
-                        delete_site_icon_file(prev_file)
-                    icon_cfgs[site] = {
-                        "provider": ic_prov,
-                        "slug": ic_slug,
-                        "variant": ic_var,
-                        "file": "",
-                    }
-            save_site_icon_configs(database, icon_cfgs)
+                    next_ic = {"provider": ic_prov, "slug": ic_slug, "variant": ic_var, "file": ""}
+
+        next_archive = validate_archive_name(str(body.get("archive_name", ""))) if "archive_name" in body else None
+        return site_cfg, next_pp, next_ic, ("" if next_archive is None else next_archive)
+
+    async def api_site_schemas_list(request: Request) -> Response:
+        if err := _guard_api(request):
+            return err
+        return JSONResponse({"schemas": list_site_schemas()})
+
+    async def api_site_profiles_list(request: Request) -> Response:
+        if err := _guard_api(request):
+            return err
+        site_filter = str(request.query_params.get("site", "")).strip().lower() or None
+        settings = get_app_settings(database)
+        conf = load_global_config(database)
+        items = insights.compute_profiles_overview(database, conf, settings)
+        if site_filter:
+            items = [i for i in items if i["site"] == site_filter]
+        return JSONResponse({"profiles": items})
+
+    async def api_site_profiles_create(request: Request) -> Response:
+        if err := _guard_api(request):
+            return err
+        body = await request.json()
+        site = str(body.get("site", "")).strip().lower()
+        if not site:
+            return JSONResponse({"error": "请选择站点标识"}, status_code=400)
+        name = str(body.get("name", "")).strip()
+        is_default = body.get("is_default")
+        notes = str(body.get("notes", "")).strip()
+        try:
+            site_cfg, next_pp, next_ic, archive_name = _merge_profile_payload(
+                site,
+                {},
+                {"enabled": site == "twitter", "mode": "builtin", "date_template": DEFAULT_DATE_TEMPLATE, "extra_args": "", "custom_command": ""},
+                None,
+                body,
+            )
+            created = create_site_profile(
+                database,
+                site=site,
+                name=name,
+                is_default=None if is_default is None else bool(is_default),
+                config=site_cfg,
+                postprocess_config=next_pp,
+                icon_config=next_ic,
+                archive_name=archive_name,
+                account_id=str(body.get("account_id", "")),
+                account_handle=str(body.get("account_handle", "")),
+                notes=notes,
+            )
+        except (ValueError, json.JSONDecodeError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        manager.emit_global({"type": "config_changed"})
+        return JSONResponse({"profile": _build_site_profile_detail(created, site)}, status_code=201)
+
+    async def api_site_profile_get(request: Request) -> Response:
+        if err := _guard_api(request):
+            return err
+        profile_id = int(request.path_params["profile_id"])
+        prof = get_site_profile(database, profile_id)
+        if prof is None:
+            return JSONResponse({"error": "站点档案不存在"}, status_code=404)
+        return JSONResponse(_build_site_profile_detail(prof, prof["site"]))
+
+    async def api_site_profile_put(request: Request) -> Response:
+        if err := _guard_api(request):
+            return err
+        profile_id = int(request.path_params["profile_id"])
+        prof = get_site_profile(database, profile_id)
+        if prof is None:
+            return JSONResponse({"error": "站点档案不存在"}, status_code=404)
+        body = await request.json()
+        try:
+            site_cfg, next_pp, next_ic, archive_name = _merge_profile_payload(
+                prof["site"],
+                prof["config"],
+                prof["postprocess_config"],
+                prof["icon_config"],
+                body,
+            )
+            updated = update_site_profile(
+                database,
+                profile_id,
+                name=str(body["name"]).strip() if "name" in body else None,
+                is_default=bool(body["is_default"]) if "is_default" in body else None,
+                config=site_cfg,
+                postprocess_config=next_pp,
+                icon_config=next_ic if "icon_config" in body else ...,
+                archive_name=archive_name if "archive_name" in body else None,
+                account_id=str(body["account_id"]) if "account_id" in body else None,
+                account_handle=str(body["account_handle"]) if "account_handle" in body else None,
+                notes=str(body["notes"]) if "notes" in body else None,
+            )
+        except (ValueError, json.JSONDecodeError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        assert updated is not None
+        manager.emit_global({"type": "config_changed"})
+        return JSONResponse({"ok": True, "cookie_count": updated["cookie_count"], "profile": _build_site_profile_detail(updated, updated["site"])})
+
+    async def api_site_profile_delete(request: Request) -> Response:
+        if err := _guard_api(request):
+            return err
+        profile_id = int(request.path_params["profile_id"])
+        if not delete_site_profile(database, profile_id):
+            return JSONResponse({"error": "站点档案不存在"}, status_code=404)
+        manager.emit_global({"type": "config_changed"})
+        return JSONResponse({"ok": True})
+
+    async def api_config_site_get(request: Request) -> Response:
+        if err := _guard_api(request):
+            return err
+        site = request.path_params["site"].strip().lower()
+        prof = get_default_site_profile(database, site)
+        return JSONResponse(_build_site_profile_detail(prof, site))
+
+    async def api_config_site_put(request: Request) -> Response:
+        if err := _guard_api(request):
+            return err
+        site = request.path_params["site"].strip().lower()
+        if not site:
+            return JSONResponse({"error": "站点名不能为空"}, status_code=400)
+        body = await request.json()
+        prof = get_default_site_profile(database, site)
+        try:
+            if prof is None:
+                settings = get_app_settings(database)
+                default_pp = {
+                    "enabled": site in settings["postprocess_default_sites"],
+                    "mode": "builtin",
+                    "date_template": DEFAULT_DATE_TEMPLATE,
+                    "extra_args": "",
+                    "custom_command": "",
+                }
+                site_cfg, next_pp, next_ic, archive_name = _merge_profile_payload(site, {}, default_pp, get_site_icon_configs(database).get(site), body)
+                saved = create_site_profile(
+                    database,
+                    site=site,
+                    name=str(body.get("name", "")).strip() or "默认档案",
+                    is_default=True,
+                    config=site_cfg,
+                    postprocess_config=next_pp,
+                    icon_config=next_ic,
+                    archive_name=archive_name,
+                    notes=str(body.get("notes", "")).strip(),
+                )
+            else:
+                site_cfg, next_pp, next_ic, archive_name = _merge_profile_payload(
+                    site,
+                    prof["config"],
+                    prof["postprocess_config"],
+                    prof["icon_config"],
+                    body,
+                )
+                saved = update_site_profile(
+                    database,
+                    prof["id"],
+                    name=str(body["name"]).strip() if "name" in body else None,
+                    is_default=True,
+                    config=site_cfg,
+                    postprocess_config=next_pp,
+                    icon_config=next_ic if "icon_config" in body else ...,
+                    archive_name=archive_name if "archive_name" in body else None,
+                    notes=str(body["notes"]) if "notes" in body else None,
+                )
+                assert saved is not None
+        except (ValueError, json.JSONDecodeError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
 
         manager.emit_global({"type": "config_changed"})
-        return JSONResponse({"ok": True, "cookie_count": len(site_cfg.get("cookies", {}))})
+        return JSONResponse({"ok": True, "cookie_count": saved["cookie_count"], "profile": _build_site_profile_detail(saved, site)})
 
     async def api_config_postprocess_preview(request: Request) -> Response:
         if err := _guard_api(request):
@@ -1308,10 +1595,14 @@ def create_app(db: Database | None = None) -> Starlette:
     async def api_config_site_delete(request: Request) -> Response:
         if err := _guard_api(request):
             return err
-        site = request.path_params["site"].strip()
+        site = request.path_params["site"].strip().lower()
+        profiles = list_site_profiles(database, site=site)
+        changed = False
+        for p in profiles:
+            if delete_site_profile(database, p["id"]):
+                changed = True
         conf = load_global_config(database)
         extractor = conf.get("extractor", {})
-        changed = False
         if isinstance(extractor, dict) and site in extractor:
             extractor.pop(site)
             save_global_config(database, conf, note=f"删除站点 {site} 配置")
@@ -1360,12 +1651,7 @@ def create_app(db: Database | None = None) -> Starlette:
             return "ICO 文件头校验失败"
         return None
 
-    async def api_config_site_icon_upload(request: Request) -> Response:
-        if err := _guard_api(request):
-            return err
-        site = request.path_params["site"].strip()
-        if not site:
-            return JSONResponse({"error": "站点名不能为空"}, status_code=400)
+    async def _upload_icon_for_profile(request: Request, *, site: str, profile_id: int | None = None) -> Response:
         ct = request.headers.get("content-type", "")
         if "multipart/form-data" not in ct:
             return JSONResponse({"error": "请通过 multipart/form-data 上传图标文件"}, status_code=400)
@@ -1373,11 +1659,14 @@ def create_app(db: Database | None = None) -> Starlette:
         upload = form.get("file")
         if upload is None:
             return JSONResponse({"error": "缺少上传文件字段 file"}, status_code=400)
-        orig_name = str(getattr(upload, "filename", "") or "")
-        ext = Path(orig_name).suffix.lower()
-        if ext not in _ICON_MIME_MAP:
-            return JSONResponse({"error": "仅支持 .svg、.png、.webp、.jpg、.jpeg、.ico 格式"}, status_code=400)
-        raw = await upload.read()
+        try:
+            orig_name = str(getattr(upload, "filename", "") or "")
+            ext = Path(orig_name).suffix.lower()
+            if ext not in _ICON_MIME_MAP:
+                return JSONResponse({"error": "仅支持 .svg、.png、.webp、.jpg、.jpeg、.ico 格式"}, status_code=400)
+            raw = await upload.read()
+        finally:
+            await upload.close()
         err_msg = _validate_icon_bytes(ext, raw)
         if err_msg:
             return JSONResponse({"error": err_msg}, status_code=400)
@@ -1386,29 +1675,68 @@ def create_app(db: Database | None = None) -> Starlette:
         digest = hashlib.sha256(raw).hexdigest()[:10]
         fname = f"{safe_site}-{digest}{ext}"
         icons_dir = get_site_icons_dir()
-        target = icons_dir / fname
-        target.write_bytes(raw)
+        (icons_dir / fname).write_bytes(raw)
+        new_cfg = {"provider": "upload", "slug": "", "variant": "normal", "file": fname}
+
+        if profile_id is not None:
+            updated = update_site_profile(database, profile_id, icon_config=new_cfg)
+            if updated is None:
+                return JSONResponse({"error": "站点档案不存在"}, status_code=404)
+            manager.emit_global({"type": "config_changed"})
+            return JSONResponse({"ok": True, "icon_config": updated["icon_config"], "url": f"/api/site-icons/file/{fname}"})
+
+        def_prof = get_default_site_profile(database, site)
+        if def_prof is not None:
+            updated = update_site_profile(database, def_prof["id"], icon_config=new_cfg)
+            assert updated is not None
+            manager.emit_global({"type": "config_changed"})
+            return JSONResponse({"ok": True, "icon_config": updated["icon_config"], "url": f"/api/site-icons/file/{fname}"})
 
         icon_cfgs = get_site_icon_configs(database)
         prev = icon_cfgs.get(site)
         if isinstance(prev, dict) and prev.get("file") and prev["file"] != fname:
             delete_site_icon_file(prev["file"])
-        new_cfg = {"provider": "upload", "slug": "", "variant": "normal", "file": fname}
         icon_cfgs[site] = new_cfg
         save_site_icon_configs(database, icon_cfgs)
         manager.emit_global({"type": "config_changed"})
-        return JSONResponse(
-            {
-                "ok": True,
-                "icon_config": icon_cfgs[site],
-                "url": f"/api/site-icons/file/{fname}",
-            }
-        )
+        return JSONResponse({"ok": True, "icon_config": new_cfg, "url": f"/api/site-icons/file/{fname}"})
+
+    async def api_site_profile_icon_upload(request: Request) -> Response:
+        if err := _guard_api(request):
+            return err
+        profile_id = int(request.path_params["profile_id"])
+        prof = get_site_profile(database, profile_id)
+        if prof is None:
+            return JSONResponse({"error": "站点档案不存在"}, status_code=404)
+        return await _upload_icon_for_profile(request, site=prof["site"], profile_id=profile_id)
+
+    async def api_site_profile_icon_delete(request: Request) -> Response:
+        if err := _guard_api(request):
+            return err
+        profile_id = int(request.path_params["profile_id"])
+        updated = update_site_profile(database, profile_id, icon_config=None)
+        if updated is None:
+            return JSONResponse({"error": "站点档案不存在"}, status_code=404)
+        manager.emit_global({"type": "config_changed"})
+        return JSONResponse({"ok": True})
+
+    async def api_config_site_icon_upload(request: Request) -> Response:
+        if err := _guard_api(request):
+            return err
+        site = request.path_params["site"].strip().lower()
+        if not site:
+            return JSONResponse({"error": "站点名不能为空"}, status_code=400)
+        return await _upload_icon_for_profile(request, site=site)
 
     async def api_config_site_icon_delete(request: Request) -> Response:
         if err := _guard_api(request):
             return err
-        site = request.path_params["site"].strip()
+        site = request.path_params["site"].strip().lower()
+        def_prof = get_default_site_profile(database, site)
+        if def_prof is not None:
+            update_site_profile(database, def_prof["id"], icon_config=None)
+            manager.emit_global({"type": "config_changed"})
+            return JSONResponse({"ok": True})
         icon_cfgs = get_site_icon_configs(database)
         prev = icon_cfgs.pop(site, None)
         if prev is not None:
@@ -1507,6 +1835,12 @@ def create_app(db: Database | None = None) -> Starlette:
             return JSONResponse({"ok": False, "error": "请先提供一条有效的 HTTP/HTTPS URL"}, status_code=400)
         proxy_mode = str(body.get("proxy_mode", "inherit")).strip() or "inherit"
         proxy_url = str(body.get("proxy_url", "")).strip()
+        profile_id_raw = body.get("profile_id")
+        probe_profiles: dict[str, dict[str, Any]] | None = None
+        if profile_id_raw is not None and str(profile_id_raw).strip().isdigit():
+            prof = get_site_profile(database, int(str(profile_id_raw).strip()))
+            if prof is not None:
+                probe_profiles = {prof["site"]: prof}
 
         settings = get_app_settings(database)
         base_conf = load_global_config(database)
@@ -1516,6 +1850,7 @@ def create_app(db: Database | None = None) -> Starlette:
             proxy_mode=proxy_mode,
             proxy_url=proxy_url,
             postprocess_mode="disabled",
+            site_profiles=probe_profiles,
         )
         secret_values = extract_secret_values(runtime_conf, extra_secrets=[proxy_url, settings["global_proxy"]])
         tmp_conf_path = get_data_dir() / f".probe-conf-{id(request)}.json"
@@ -1573,6 +1908,7 @@ def create_app(db: Database | None = None) -> Starlette:
         except Exception as exc:
             return JSONResponse({"error": f"JSON 格式错误: {exc}"}, status_code=400)
         snap_id = save_global_config(database, parsed, note=note)
+        sync_all_legacy_sites_to_profiles(database)
         manager.emit_global({"type": "config_changed"})
         return JSONResponse({"ok": True, "snapshot_id": snap_id})
 
@@ -1586,6 +1922,7 @@ def create_app(db: Database | None = None) -> Starlette:
             return JSONResponse({"error": "配置快照不存在"}, status_code=404)
         parsed = json.loads(row["config_json"])
         new_id = save_global_config(database, parsed, note=f"回滚至快照 #{snap_id}")
+        sync_all_legacy_sites_to_profiles(database)
         manager.emit_global({"type": "config_changed"})
         return JSONResponse({"ok": True, "snapshot_id": new_id})
 
@@ -1652,6 +1989,7 @@ def create_app(db: Database | None = None) -> Starlette:
             return err
         body = await request.json()
         channel = body.get("channel")
+        channel_id = body.get("channel_id")
         cfg = body.get("config") or notifier.load_notification_config(database)
         settings = get_app_settings(database)
         res = await asyncio.to_thread(
@@ -1660,13 +1998,33 @@ def create_app(db: Database | None = None) -> Starlette:
             cfg,
             channel,
             settings["global_proxy"],
+            channel_id=channel_id,
         )
         return JSONResponse(res)
+
+    async def api_archive_twitter_profiles_get(request: Request) -> Response:
+        if err := _guard_sync_or_admin(request):
+            return err
+        ov = await asyncio.to_thread(twitter_likes.get_twitter_sync_overview, database)
+        return JSONResponse({"profiles": ov["profiles"], "count": ov["count"]})
 
     async def api_archive_twitter_ids_get(request: Request) -> Response:
         if err := _guard_sync_or_admin(request):
             return err
-        payload = await asyncio.to_thread(twitter_likes.get_twitter_ids_payload, database, None, True)
+        profile_ids: list[int] | None = None
+        if "profile_ids" in request.query_params:
+            profile_ids = parse_dedup_profile_ids(request.query_params.get("profile_ids", ""))
+        elif "profile_id" in request.query_params:
+            raw_pid = request.query_params.get("profile_id", "").strip()
+            profile_ids = [int(raw_pid)] if raw_pid.isdigit() and int(raw_pid) > 0 else []
+
+        payload = await asyncio.to_thread(
+            twitter_likes.get_twitter_ids_payload,
+            database,
+            None,
+            True,
+            profile_ids=profile_ids,
+        )
         if_none_match = request.headers.get("If-None-Match", "").strip('"')
         if if_none_match and if_none_match == payload["etag"]:
             return Response(status_code=304, headers={"ETag": f'"{payload["etag"]}"', "Cache-Control": "no-cache"})
@@ -1679,14 +2037,59 @@ def create_app(db: Database | None = None) -> Starlette:
         add_ids = body.get("add") if isinstance(body.get("add"), list) else []
         remove_ids = body.get("remove") if isinstance(body.get("remove"), list) else []
         source = str(body.get("source", "browser")).strip() or "browser"
-        res = await asyncio.to_thread(twitter_likes.update_browser_ids, database, add_ids, remove_ids, source)
-        return JSONResponse({"ok": True, **res})
+        raw_pid = body.get("profile_id")
+        req_pid = int(raw_pid) if raw_pid is not None and str(raw_pid).strip().isdigit() and int(str(raw_pid).strip()) > 0 else None
+        account_id = str(body.get("account_id", "") or "").strip()
+        account_handle = str(body.get("account_handle", "") or "").strip()
+
+        need_account_verify = _has_valid_sync_token(request) or bool(account_id or account_handle) or (source == "browser" and req_pid is None)
+        if need_account_verify:
+            matched = await asyncio.to_thread(
+                twitter_likes.match_twitter_profile_by_account,
+                database,
+                account_id=account_id,
+                account_handle=account_handle,
+                profile_id=req_pid,
+            )
+            if matched is None:
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "reason": "account_not_matched",
+                        "error": "当前登录的 Twitter 账号未匹配服务器中的任何 Twitter 凭据，已拒绝回传",
+                    },
+                    status_code=403,
+                )
+            target_pid = int(matched["id"])
+            target_name = matched["name"]
+        else:
+            if req_pid is not None:
+                prof = get_site_profile(database, req_pid)
+                if prof is None or prof["site"] != "twitter":
+                    return JSONResponse({"error": f"Twitter 配置档案不存在: #{req_pid}"}, status_code=400)
+            else:
+                prof = get_default_site_profile(database, "twitter")
+            target_pid = int(prof["id"]) if prof is not None else 0
+            target_name = prof["name"] if prof is not None else ""
+
+        try:
+            res = await asyncio.to_thread(
+                twitter_likes.update_browser_ids,
+                database,
+                add_ids,
+                remove_ids,
+                source,
+                profile_id=target_pid,
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({"ok": True, "profile_id": target_pid, "profile_name": target_name, **res})
 
     async def api_twitter_sync_status(request: Request) -> Response:
         if err := _guard_api(request):
             return err
         token = twitter_likes.get_or_create_sync_token(database)
-        summary = await asyncio.to_thread(twitter_likes.get_twitter_ids_payload, database, None, False)
+        summary = await asyncio.to_thread(twitter_likes.get_twitter_sync_overview, database)
         return JSONResponse({"token": token, **summary})
 
     async def api_twitter_sync_rotate_token(request: Request) -> Response:
@@ -1698,29 +2101,59 @@ def create_app(db: Database | None = None) -> Starlette:
     async def api_twitter_sync_scan_disk(request: Request) -> Response:
         if err := _guard_api(request):
             return err
-        scan_res = await asyncio.to_thread(twitter_likes.scan_twitter_disk_dir, database)
-        summary = await asyncio.to_thread(twitter_likes.get_twitter_ids_payload, database, None, False)
+        req_pid: int | None = None
+        subdir = ""
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                raw_pid = body.get("profile_id")
+                if raw_pid is not None and str(raw_pid).strip().isdigit() and int(str(raw_pid).strip()) > 0:
+                    req_pid = int(str(raw_pid).strip())
+                subdir = str(body.get("subdir", "") or "").strip()
+        except Exception:
+            pass
+        try:
+            scan_res = await asyncio.to_thread(
+                twitter_likes.scan_twitter_disk_dir,
+                database,
+                profile_id=req_pid,
+                subdir=subdir,
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        summary = await asyncio.to_thread(twitter_likes.get_twitter_sync_overview, database)
         return JSONResponse({"ok": True, **scan_res, **summary})
 
     async def api_twitter_sync_import_like_js(request: Request) -> Response:
         if err := _guard_api(request):
             return err
         ct = request.headers.get("content-type", "")
+        req_pid: int | None = None
+        upload = None
         try:
             if "multipart/form-data" in ct:
                 form = await request.form()
                 upload = form.get("file")
                 if upload is None:
                     raise ValueError("缺少上传文件")
+                raw_pid = str(form.get("profile_id", "") or "").strip()
+                if raw_pid.isdigit() and int(raw_pid) > 0:
+                    req_pid = int(raw_pid)
                 raw_bytes = await upload.read()
                 content = raw_bytes.decode("utf-8", errors="replace")
             else:
                 body = await request.json()
+                raw_pid = str(body.get("profile_id", "") or "").strip()
+                if raw_pid.isdigit() and int(raw_pid) > 0:
+                    req_pid = int(raw_pid)
                 content = str(body.get("content", ""))
-            imp_res = await asyncio.to_thread(twitter_likes.import_like_js, database, content)
+            imp_res = await asyncio.to_thread(twitter_likes.import_like_js, database, content, profile_id=req_pid)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
-        summary = await asyncio.to_thread(twitter_likes.get_twitter_ids_payload, database, None, False)
+        finally:
+            if upload is not None and hasattr(upload, "close"):
+                await upload.close()
+        summary = await asyncio.to_thread(twitter_likes.get_twitter_sync_overview, database)
         return JSONResponse({"ok": True, **imp_res, **summary})
 
     async def api_twitter_sync_userscript(request: Request) -> Response:
@@ -1782,6 +2215,14 @@ def create_app(db: Database | None = None) -> Starlette:
         Route("/api/config/postprocess-preview", api_config_postprocess_preview, methods=["POST"]),
         Route("/api/sites/health", api_sites_health, methods=["GET"]),
         Route("/api/extractors", api_extractors_list, methods=["GET"]),
+        Route("/api/site-schemas", api_site_schemas_list, methods=["GET"]),
+        Route("/api/site-profiles", api_site_profiles_list, methods=["GET"]),
+        Route("/api/site-profiles", api_site_profiles_create, methods=["POST"]),
+        Route("/api/site-profiles/{profile_id:int}", api_site_profile_get, methods=["GET"]),
+        Route("/api/site-profiles/{profile_id:int}", api_site_profile_put, methods=["PUT"]),
+        Route("/api/site-profiles/{profile_id:int}", api_site_profile_delete, methods=["DELETE"]),
+        Route("/api/site-profiles/{profile_id:int}/icon/upload", api_site_profile_icon_upload, methods=["POST"]),
+        Route("/api/site-profiles/{profile_id:int}/icon", api_site_profile_icon_delete, methods=["DELETE"]),
         Route("/api/config/site/{site:str}", api_config_site_get, methods=["GET"]),
         Route("/api/config/site/{site:str}", api_config_site_put, methods=["PUT"]),
         Route("/api/config/site/{site:str}", api_config_site_delete, methods=["DELETE"]),
@@ -1794,6 +2235,7 @@ def create_app(db: Database | None = None) -> Starlette:
         Route("/api/inputs", api_inputs_list, methods=["GET"]),
         Route("/api/inputs/upload", api_inputs_upload, methods=["POST"]),
         Route("/api/inputs/{filename:str}", api_inputs_delete, methods=["DELETE"]),
+        Route("/api/archive/twitter-profiles", api_archive_twitter_profiles_get, methods=["GET"]),
         Route("/api/archive/twitter-ids", api_archive_twitter_ids_get, methods=["GET"]),
         Route("/api/archive/twitter-ids", api_archive_twitter_ids_post, methods=["POST"]),
         Route("/api/twitter-sync/status", api_twitter_sync_status, methods=["GET"]),

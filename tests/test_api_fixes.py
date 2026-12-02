@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,17 +11,25 @@ try:
 except ImportError:
     create_app = None
 from app.config_manager import (
+    commit_merged_archive_delta,
     get_app_settings,
     get_postprocess_site_configs,
     get_site_icon_configs,
     get_site_icons_dir,
+    load_global_config,
+    prepare_merged_archive,
+    read_archive_entries,
+    resolve_archive_path,
     save_global_config,
     save_input_file,
     save_postprocess_site_configs,
+    synthesize_runtime_config,
 )
 from app.db import Database
 from app.insights import compute_effective_config, list_available_extractors
 from app.runner import TaskManager
+from app.site_profiles import ensure_site_profiles_migrated, list_site_profiles, resolve_profiles_for_run
+from app.site_schema import get_extractor_builtin_defaults, get_site_schema
 
 
 async def asgi_request(
@@ -367,6 +376,487 @@ class ApiAndRunnerFixesTests(unittest.TestCase):
             self.assertEqual(st_del, 200)
             self.assertFalse((get_site_icons_dir() / fname2).exists())
             self.assertNotIn("twitter", get_site_icon_configs(self.db))
+
+        asyncio.run(_scenario())
+
+
+class Phase1SiteProfilesAndSchemaTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.data_dir = self.root / "data"
+        self.dl_dir = self.root / "downloads"
+        self.data_dir.mkdir()
+        self.dl_dir.mkdir()
+        self.env_patch = patch.dict(
+            "os.environ",
+            {
+                "DATA_DIR": str(self.data_dir),
+                "DOWNLOAD_DIR": str(self.dl_dir),
+                "WEB_AUTH_DISABLED": "true",
+            },
+        )
+        self.env_patch.start()
+        self.db = Database(self.data_dir / "app.db")
+        self.db.init_schema()
+
+    def tearDown(self) -> None:
+        self.env_patch.stop()
+        self.tmp.cleanup()
+
+    def test_site_capability_schemas(self) -> None:
+        r34 = get_site_schema("rule34")
+        self.assertTrue(r34["is_curated"])
+        self.assertEqual(r34["auth_fields"], ["user-id", "api-key"])
+        self.assertIn("cookies", r34["advanced_auth_fields"])
+        self.assertIn("username", r34["advanced_auth_fields"])
+
+        tw = get_site_schema("twitter")
+        self.assertTrue(tw["is_curated"])
+        self.assertEqual(tw["auth_fields"], ["cookies", "browser"])
+        tw_opt_keys = {o["key"] for o in tw["site_options"]}
+        self.assertIn("retweets", tw_opt_keys)
+        self.assertIn("videos", tw_opt_keys)
+
+        px = get_site_schema("pixiv")
+        self.assertTrue(px["is_curated"])
+        self.assertEqual(px["auth_fields"], ["refresh-token"])
+
+        unlisted = get_site_schema("unlisted_demo_site")
+        self.assertFalse(unlisted["is_curated"])
+        self.assertEqual(unlisted["auth_fields"], ["cookies", "username", "password"])
+        self.assertEqual(unlisted["site_options"], [])
+
+    def test_legacy_config_migrates_to_default_site_profile(self) -> None:
+        save_global_config(
+            self.db,
+            {
+                "extractor": {
+                    "twitter": {"cookies": {"auth_token": "legacy_tok"}},
+                    "rule34": {"user-id": "42", "api-key": "k42"},
+                }
+            },
+        )
+        migrated = ensure_site_profiles_migrated(self.db)
+        self.assertGreaterEqual(migrated, 2)
+        profiles = list_site_profiles(self.db)
+        by_site = {p["site"]: p for p in profiles}
+        self.assertIn("twitter", by_site)
+        self.assertTrue(by_site["twitter"]["is_default"])
+        self.assertIn("auth_token", by_site["twitter"]["config"].get("cookies", {}))
+        self.assertIn("rule34", by_site)
+        self.assertEqual(by_site["rule34"]["config"].get("user-id"), "42")
+        self.assertEqual(by_site["rule34"]["config"].get("api-key"), "k42")
+
+    @unittest.skipUnless(create_app is not None, "starlette not installed")
+    def test_multi_profile_binding_effective_runtime_and_delete_promotion(self) -> None:
+        app = create_app(self.db)
+
+        async def _scenario() -> None:
+            st1, _, b1 = await asgi_request(
+                app,
+                "POST",
+                "/api/site-profiles",
+                body={
+                    "site": "twitter",
+                    "name": "主号",
+                    "is_default": True,
+                    "cookies_input": "auth_token=main_tok; ct0=main_ct0",
+                },
+            )
+            self.assertEqual(st1, 201)
+            main_id = json.loads(b1)["profile"]["id"]
+
+            st2, _, b2 = await asgi_request(
+                app,
+                "POST",
+                "/api/site-profiles",
+                body={
+                    "site": "twitter",
+                    "name": "小号",
+                    "cookies_input": "auth_token=alt_tok; ct0=alt_ct0",
+                    "archive_name": "twitter-alt.sqlite3",
+                    "site_options": {"retweets": False, "videos": True},
+                },
+            )
+            self.assertEqual(st2, 201)
+            alt_id = json.loads(b2)["profile"]["id"]
+            self.assertNotEqual(main_id, alt_id)
+
+            st_task, _, b_task = await asgi_request(
+                app,
+                "POST",
+                "/api/tasks",
+                body={
+                    "name": "小号红心",
+                    "cron_expr": "0 */6 * * *",
+                    "enabled": True,
+                    "urls": ["https://x.com/example/likes"],
+                    "use_archive": True,
+                    "site_profiles": {"twitter": alt_id},
+                },
+            )
+            self.assertEqual(st_task, 201)
+            task_obj = json.loads(b_task)["task"]
+            self.assertEqual(task_obj["site_profiles"], {"twitter": alt_id})
+
+            st_eff, _, b_eff = await asgi_request(
+                app,
+                "POST",
+                "/api/config/effective",
+                body={
+                    "task_id": task_obj["id"],
+                    "urls": ["https://x.com/example/likes"],
+                    "use_archive": True,
+                    "site_profiles": {"twitter": alt_id},
+                },
+            )
+            self.assertEqual(st_eff, 200)
+            eff = json.loads(b_eff)
+            self.assertEqual(eff["resolved_profiles"]["twitter"]["id"], alt_id)
+            self.assertEqual(eff["fields"]["archive"]["archive_name"], "twitter-alt.sqlite3")
+            self.assertEqual(eff["fields"]["archive"]["source"], "site:twitter")
+
+            resolved = resolve_profiles_for_run(
+                self.db,
+                selected_map={"twitter": alt_id},
+            )
+            effective_archive = resolved["twitter"]["archive_name"]
+            self.assertEqual(effective_archive, "twitter-alt.sqlite3")
+            runtime = synthesize_runtime_config(
+                load_global_config(self.db),
+                use_archive=True,
+                archive_path=resolve_archive_path(effective_archive, data_dir=self.data_dir),
+                site_profiles=resolved,
+                download_dir=self.dl_dir,
+            )
+            tw_cfg = runtime["extractor"]["twitter"]
+            self.assertEqual(tw_cfg["cookies"]["auth_token"], "alt_tok")
+            self.assertIs(tw_cfg["retweets"], False)
+            self.assertIs(tw_cfg["videos"], True)
+            self.assertEqual(runtime["extractor"]["archive"], str(self.data_dir / "twitter-alt.sqlite3"))
+
+            # Main profile stays intact; deleting main promotes alt to default
+            st_main, _, b_main = await asgi_request(app, "GET", f"/api/site-profiles/{main_id}")
+            self.assertEqual(st_main, 200)
+            self.assertEqual(json.loads(b_main)["archive_name"], "")
+
+            st_del, _, _ = await asgi_request(app, "DELETE", f"/api/site-profiles/{main_id}")
+            self.assertEqual(st_del, 200)
+            st_alt, _, b_alt = await asgi_request(app, "GET", f"/api/site-profiles/{alt_id}")
+            self.assertEqual(st_alt, 200)
+            self.assertTrue(json.loads(b_alt)["is_default"])
+
+        asyncio.run(_scenario())
+
+    @unittest.skipUnless(create_app is not None, "starlette not installed")
+    def test_global_default_filename_settings_and_inheritance(self) -> None:
+        app = create_app(self.db)
+
+        async def _scenario() -> None:
+            tpl = "{date:%Y-%m-%d}_{id}.{extension}"
+            st_put, _, _ = await asgi_request(
+                app,
+                "PUT",
+                "/api/config/settings",
+                body={"default_filename": tpl},
+            )
+            self.assertEqual(st_put, 200)
+
+            st_ov, _, b_ov = await asgi_request(app, "GET", "/api/config/overview")
+            self.assertEqual(st_ov, 200)
+            self.assertEqual(json.loads(b_ov)["default_filename"], tpl)
+
+            st_eff, _, b_eff = await asgi_request(
+                app,
+                "POST",
+                "/api/config/effective",
+                body={"urls": ["https://x.com/example/status/1"]},
+            )
+            self.assertEqual(st_eff, 200)
+            eff = json.loads(b_eff)
+            self.assertEqual(eff["fields"]["filename"]["value"], tpl)
+            self.assertEqual(eff["fields"]["filename"]["source"], "global")
+
+        asyncio.run(_scenario())
+
+    @unittest.skipUnless(create_app is not None, "starlette not installed")
+    def test_auto_isolated_archive_and_cross_profile_dedup_delta(self) -> None:
+        app = create_app(self.db)
+
+        async def _scenario() -> None:
+            st1, _, b1 = await asgi_request(
+                app,
+                "POST",
+                "/api/site-profiles",
+                body={"site": "twitter", "name": "A主号", "cookies_input": "auth_token=a; ct0=a; twid=u%3D100001"},
+            )
+            self.assertEqual(st1, 201)
+            prof_a = json.loads(b1)["profile"]
+            self.assertEqual(prof_a["effective_archive_name"], "archive.sqlite3")
+            self.assertEqual(prof_a["account_id"], "100001")
+
+            st2, _, b2 = await asgi_request(
+                app,
+                "POST",
+                "/api/site-profiles",
+                body={"site": "twitter", "name": "B小号", "cookies_input": "auth_token=b; ct0=b; twid=u%3D200002"},
+            )
+            self.assertEqual(st2, 201)
+            prof_b = json.loads(b2)["profile"]
+            expected_b_arch = f"archive-twitter-{prof_b['id']}.sqlite3"
+            self.assertEqual(prof_b["archive_name"], expected_b_arch)
+            self.assertEqual(prof_b["effective_archive_name"], expected_b_arch)
+            self.assertEqual(prof_b["account_id"], "200002")
+
+            # Seed Profile A archive with existing entries; run on Profile B with Profile A in dedup sources
+            arch_a = self.data_dir / "archive.sqlite3"
+            arch_b = self.data_dir / expected_b_arch
+            tmp_arch = self.data_dir / ".runtime-archive-test.sqlite3"
+            with sqlite3.connect(str(arch_a)) as ca:
+                ca.execute("CREATE TABLE archive (entry TEXT PRIMARY KEY) WITHOUT ROWID")
+                ca.execute("INSERT INTO archive (entry) VALUES ('twitter_111_0')")
+            ca.close()
+            with sqlite3.connect(str(arch_b)) as cb:
+                cb.execute("CREATE TABLE archive (entry TEXT PRIMARY KEY) WITHOUT ROWID")
+                cb.execute("INSERT INTO archive (entry) VALUES ('twitter_222_0')")
+            cb.close()
+
+            pre = prepare_merged_archive(arch_b, [arch_a], tmp_arch)
+            self.assertEqual(pre, {"twitter_111_0", "twitter_222_0"})
+            # Simulate gallery-dl writing only new entry for tweet 333 into tmp_arch
+            with sqlite3.connect(str(tmp_arch)) as ct:
+                ct.execute("INSERT INTO archive (entry) VALUES ('twitter_333_0')")
+            ct.close()
+            delta = commit_merged_archive_delta(tmp_arch, arch_b, pre)
+            self.assertEqual(delta, 1)
+            self.assertFalse(tmp_arch.exists())
+            self.assertEqual(read_archive_entries(arch_a), {"twitter_111_0"})
+            self.assertEqual(read_archive_entries(arch_b), {"twitter_222_0", "twitter_333_0"})
+
+            # Task effective preview reflects extra dedup_profiles cleanly
+            st_eff, _, b_eff = await asgi_request(
+                app,
+                "POST",
+                "/api/config/effective",
+                body={
+                    "urls": ["https://x.com/demo/likes"],
+                    "use_archive": True,
+                    "site_profiles": {"twitter": prof_b["id"]},
+                    "archive_dedup_profiles": [prof_a["id"], prof_b["id"]],
+                },
+            )
+            self.assertEqual(st_eff, 200)
+            eff = json.loads(b_eff)
+            self.assertEqual(eff["fields"]["archive"]["archive_name"], expected_b_arch)
+            dedup_list = eff["fields"]["archive"]["dedup_profiles"]
+            self.assertEqual(len(dedup_list), 1)
+            self.assertEqual(dedup_list[0]["id"], prof_a["id"])
+
+        asyncio.run(_scenario())
+
+    @unittest.skipUnless(create_app is not None, "starlette not installed")
+    def test_per_profile_twitter_likes_and_strict_account_verification(self) -> None:
+        app = create_app(self.db)
+
+        async def _scenario() -> None:
+            _, _, b1 = await asgi_request(
+                app,
+                "POST",
+                "/api/site-profiles",
+                body={
+                    "site": "twitter",
+                    "name": "主号",
+                    "cookies_input": "auth_token=m; ct0=m; twid=u%3D100001",
+                    "account_handle": "@main_acc",
+                },
+            )
+            pid_a = json.loads(b1)["profile"]["id"]
+            _, _, b2 = await asgi_request(
+                app,
+                "POST",
+                "/api/site-profiles",
+                body={
+                    "site": "twitter",
+                    "name": "小号",
+                    "cookies_input": "auth_token=s; ct0=s; twid=u%3D200002",
+                    "account_handle": "alt_acc",
+                },
+            )
+            pid_b = json.loads(b2)["profile"]["id"]
+
+            # Import separate like.js data per profile
+            st_imp_a, _, _ = await asgi_request(
+                app,
+                "POST",
+                "/api/twitter-sync/import-like-js",
+                body={"profile_id": pid_a, "content": "https://x.com/a/status/111111111111111111"},
+            )
+            self.assertEqual(st_imp_a, 200)
+            st_imp_b, _, _ = await asgi_request(
+                app,
+                "POST",
+                "/api/twitter-sync/import-like-js",
+                body={"profile_id": pid_b, "content": "https://x.com/b/status/222222222222222222"},
+            )
+            self.assertEqual(st_imp_b, 200)
+
+            # Query scoped IDs per profile
+            st_ga, _, body_ga = await asgi_request(app, "GET", f"/api/archive/twitter-ids?profile_ids={pid_a}")
+            self.assertEqual(st_ga, 200)
+            self.assertEqual(json.loads(body_ga)["ids"], ["111111111111111111"])
+
+            st_gb, _, body_gb = await asgi_request(app, "GET", f"/api/archive/twitter-ids?profile_ids={pid_b}")
+            self.assertEqual(st_gb, 200)
+            self.assertEqual(json.loads(body_gb)["ids"], ["222222222222222222"])
+
+            # Token-authenticated browser push MUST reject unmatched or empty account identity
+            _, _, st_body = await asgi_request(app, "GET", "/api/twitter-sync/status")
+            sync_token = json.loads(st_body)["token"]
+            auth_hdr = {"Authorization": f"Bearer {sync_token}"}
+
+            st_no_id, _, _ = await asgi_request(
+                app,
+                "POST",
+                "/api/archive/twitter-ids",
+                headers=auth_hdr,
+                body={"add": ["999999999999999999"], "source": "browser"},
+            )
+            self.assertEqual(st_no_id, 403)
+
+            st_unknown, _, _ = await asgi_request(
+                app,
+                "POST",
+                "/api/archive/twitter-ids",
+                headers=auth_hdr,
+                body={"add": ["999999999999999999"], "source": "browser", "account_id": "333333", "account_handle": "stranger"},
+            )
+            self.assertEqual(st_unknown, 403)
+
+            # Matched UID writes ONLY to matched profile (pid_b)
+            st_ok, _, b_ok = await asgi_request(
+                app,
+                "POST",
+                "/api/archive/twitter-ids",
+                headers=auth_hdr,
+                body={"add": ["888888888888888888"], "source": "browser", "account_id": "200002", "profile_id": pid_b},
+            )
+            self.assertEqual(st_ok, 200)
+            self.assertEqual(json.loads(b_ok)["profile_id"], pid_b)
+
+            # Mismatched profile_id vs account_id is rejected
+            st_mismatch, _, _ = await asgi_request(
+                app,
+                "POST",
+                "/api/archive/twitter-ids",
+                headers=auth_hdr,
+                body={"add": ["777777777777777777"], "source": "browser", "account_id": "200002", "profile_id": pid_a},
+            )
+            self.assertEqual(st_mismatch, 403)
+
+            _, _, ga_after = await asgi_request(app, "GET", f"/api/archive/twitter-ids?profile_ids={pid_a}")
+            _, _, gb_after = await asgi_request(app, "GET", f"/api/archive/twitter-ids?profile_ids={pid_b}")
+            self.assertEqual(json.loads(ga_after)["ids"], ["111111111111111111"])
+            self.assertEqual(json.loads(gb_after)["ids"], ["222222222222222222", "888888888888888888"])
+
+        asyncio.run(_scenario())
+
+    @unittest.skipUnless(create_app is not None, "starlette not installed")
+    def test_builtin_defaults_and_four_tier_inheritance_chains(self) -> None:
+        tw_def = get_extractor_builtin_defaults("twitter")
+        self.assertEqual(tw_def["filename"], "{tweet_id}_{num}.{extension}")
+        self.assertIs(tw_def["options"]["retweets"], False)
+        self.assertIs(tw_def["options"]["replies"], True)
+
+        r34_def = get_extractor_builtin_defaults("rule34")
+        self.assertEqual(r34_def["filename"], "{id}_{md5}.{extension}")
+
+        unlisted_def = get_extractor_builtin_defaults("unlisted_demo_site")
+        self.assertEqual(unlisted_def["filename"], "{filename}.{extension}")
+
+        tw_schema = get_site_schema("twitter")
+        opts_by_key = {o["key"]: o for o in tw_schema["site_options"]}
+        self.assertIs(opts_by_key["retweets"]["default"], False)
+        self.assertIs(opts_by_key["replies"]["default"], True)
+
+        app = create_app(self.db)
+
+        async def _scenario() -> None:
+            st_p, _, bp = await asgi_request(
+                app,
+                "POST",
+                "/api/site-profiles",
+                body={
+                    "site": "twitter",
+                    "name": "主号",
+                    "site_options": {"retweets": False, "videos": True},
+                },
+            )
+            self.assertEqual(st_p, 201)
+            pid = json.loads(bp)["profile"]["id"]
+
+            # 1. All 3 user tiers empty -> falls back to gallery-dl built-in default
+            _, _, b1 = await asgi_request(
+                app,
+                "POST",
+                "/api/config/effective",
+                body={"urls": ["https://x.com/demo/likes"], "site_profiles": {"twitter": pid}},
+            )
+            eff1 = json.loads(b1)
+            fn1 = next(c for c in eff1["chains"] if c["key"] == "filename")
+            self.assertEqual(fn1["effective"], "{tweet_id}_{num}.{extension}")
+            self.assertEqual(fn1["effective_source"], "builtin")
+            self.assertEqual([t["tier"] for t in fn1["tiers"]], ["task", "profile", "global", "builtin"])
+            self.assertTrue(fn1["tiers"][3]["active"])
+            self.assertFalse(fn1["tiers"][2]["is_set"])
+
+            # Verify site_options_resolved merges profile overrides & built-in defaults
+            self.assertEqual(len(eff1["site_options_resolved"]), 1)
+            ropts = {o["key"]: o for o in eff1["site_options_resolved"][0]["options"]}
+            self.assertEqual((ropts["retweets"]["value"], ropts["retweets"]["source"]), (False, "profile"))
+            self.assertEqual((ropts["replies"]["value"], ropts["replies"]["source"]), (True, "builtin"))
+
+            # 2. Global default_filename set -> global tier wins
+            await asgi_request(app, "PUT", "/api/config/settings", body={"default_filename": "{id}_global.{extension}"})
+            _, _, b2 = await asgi_request(
+                app,
+                "POST",
+                "/api/config/effective",
+                body={"urls": ["https://x.com/demo/likes"], "site_profiles": {"twitter": pid}},
+            )
+            fn2 = next(c for c in json.loads(b2)["chains"] if c["key"] == "filename")
+            self.assertEqual(fn2["effective"], "{id}_global.{extension}")
+            self.assertEqual(fn2["effective_source"], "global")
+            self.assertTrue(fn2["tiers"][2]["active"])
+
+            # 3. Profile sets filename -> profile tier overrides global
+            await asgi_request(app, "PUT", f"/api/site-profiles/{pid}", body={"filename": "{id}_profile.{extension}"})
+            _, _, b3 = await asgi_request(
+                app,
+                "POST",
+                "/api/config/effective",
+                body={"urls": ["https://x.com/demo/likes"], "site_profiles": {"twitter": pid}},
+            )
+            fn3 = next(c for c in json.loads(b3)["chains"] if c["key"] == "filename")
+            self.assertEqual(fn3["effective"], "{id}_profile.{extension}")
+            self.assertEqual(fn3["effective_source"], "profile")
+            self.assertTrue(fn3["tiers"][1]["active"])
+
+            # 4. Task overrides filename_format -> task tier wins
+            _, _, b4 = await asgi_request(
+                app,
+                "POST",
+                "/api/config/effective",
+                body={
+                    "urls": ["https://x.com/demo/likes"],
+                    "site_profiles": {"twitter": pid},
+                    "filename_format": "{id}_task.{extension}",
+                },
+            )
+            fn4 = next(c for c in json.loads(b4)["chains"] if c["key"] == "filename")
+            self.assertEqual(fn4["effective"], "{id}_task.{extension}")
+            self.assertEqual(fn4["effective_source"], "task")
+            self.assertTrue(fn4["tiers"][0]["active"])
 
         asyncio.run(_scenario())
 

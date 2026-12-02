@@ -1,24 +1,66 @@
 import { api } from "../api.js";
-import { el, toast, confirmModal, fmtTimeShort, fmtBytes, copyText } from "../util.js";
-import { pageHead, cardHead, field, infoBar, emptyState } from "../ui.js";
+import { el, toast, confirmModal, fmtTimeShort, fmtBytes } from "../util.js";
+import { pageHead, cardHead, field, infoBar, emptyState, helpTip } from "../ui.js";
 import { icon } from "../icons.js";
+import { renderTwitterSyncTab } from "./twitter-sync.js";
 
 const TABS = [
   { id: "general", label: "全局与代理", icon: "settings" },
   { id: "auth", label: "安全与口令", icon: "lock" },
   { id: "notifications", label: "告警通知", icon: "bell" },
-  { id: "cookies", label: "列表与同步", icon: "folder" },
-  { id: "raw", label: "原始 JSON 与快照", icon: "file-text" },
+  { id: "twitter-sync", label: "Twitter 红心同步", icon: "activity" },
+  { id: "cookies", label: "批量链接列表", icon: "folder" },
 ];
 
-function settingRow(title, description, control) {
+const CHANNEL_PROVIDERS = {
+  telegram: {
+    label: "Telegram Bot",
+    desc: "通过 Bot API 推送到私聊或群组",
+    defaults: { bot_token: "", chat_id: "", api_base: "https://api.telegram.org" },
+    fields: [
+      { prop: "bot_token", label: "Bot Token", secret: true, placeholder: "123456:ABC-DEF..." },
+      { prop: "chat_id", label: "Chat ID", placeholder: "-1001234567890" },
+      { prop: "api_base", label: "API Base URL", placeholder: "https://api.telegram.org", tooltip: "自建反代地址时填写，默认使用官方 API" },
+    ],
+  },
+  feishu: {
+    label: "飞书 / Lark 群机器人",
+    desc: "群自定义机器人 Webhook（支持签名校验）",
+    defaults: { webhook_url: "", secret: "" },
+    fields: [
+      { prop: "webhook_url", label: "Webhook URL", placeholder: "https://open.feishu.cn/open-apis/bot/v2/hook/..." },
+      { prop: "secret", label: "签名校验密钥（可选）", secret: true },
+    ],
+  },
+  bark: {
+    label: "Bark (iOS)",
+    desc: "推送到 iPhone / iPad Bark App",
+    defaults: { server_url: "https://api.day.app", device_key: "", group: "gallery-dl" },
+    fields: [
+      { prop: "server_url", label: "服务器地址", placeholder: "https://api.day.app" },
+      { prop: "device_key", label: "Device Key", secret: true },
+      { prop: "group", label: "分组标签", placeholder: "gallery-dl" },
+    ],
+  },
+  webhook: {
+    label: "自定义 Webhook",
+    desc: "向任意 HTTP 端点 POST JSON 告警载荷",
+    defaults: { url: "", headers_json: "{}" },
+    fields: [
+      { prop: "url", label: "目标 URL", placeholder: "https://your-webhook.example/hook" },
+      { prop: "headers_json", label: "自定义 Headers (JSON)", placeholder: '{"Authorization": "Bearer ..."}' },
+    ],
+  },
+};
+
+function settingRow(title, description, control, { tooltip = "" } = {}) {
   return el(
     "div",
     { class: "setting-row" },
     el(
       "div",
       { class: "setting-text" },
-      el("strong", null, title),
+      el("div", { class: "setting-text-title" }, el("strong", null, title), tooltip ? helpTip(tooltip) : null),
       description ? el("span", null, description) : null
     ),
     el("div", { class: "setting-control" }, control)
@@ -64,7 +106,7 @@ export async function renderSettings(container, route, ctx) {
       pageHead({
         eyebrow: "Settings",
         title: "系统设置",
-        subtitle: "管理全局下载策略、控制台密码、多通道告警通知、NAS 列表及原始配置快照",
+        subtitle: "管理全局下载策略、安全口令、告警渠道与同步配置",
       }),
       el("div", { class: "settings-layout" }, navEl, bodyEl)
     )
@@ -83,10 +125,10 @@ export async function renderSettings(container, route, ctx) {
     await renderAuthTab(bodyEl, isStale);
   } else if (activeTab === "notifications") {
     await renderNotificationsTab(bodyEl, isStale);
+  } else if (activeTab === "twitter-sync") {
+    await renderTwitterSyncTab(bodyEl, isStale);
   } else if (activeTab === "cookies") {
     await renderCookiesTab(bodyEl, isStale);
-  } else if (activeTab === "raw") {
-    await renderRawTab(bodyEl, ctx, isStale);
   }
 
   return () => {
@@ -106,6 +148,11 @@ async function renderGeneralTab(root, ctx, isStale = () => false) {
     placeholder: "http://host.docker.internal:7890",
   });
   const skipIn = el("input", { type: "text", value: overview?.default_skip || "abort:7", placeholder: "abort:7" });
+  const filenameIn = el("input", {
+    type: "text",
+    value: overview?.default_filename || "",
+    placeholder: "留空沿用各站点内置默认模板，如 [{date:%Y-%m-%d}] {id}.{extension}",
+  });
   const concIn = el("input", { type: "number", min: "1", max: "3", value: settings.max_concurrency ?? 1 });
   const retDaysIn = el("input", { type: "number", min: "1", max: "365", value: settings.log_retention_days ?? 30 });
   const retriesIn = el("input", { type: "number", min: "0", max: "20", value: downloader.retries ?? 4 });
@@ -164,6 +211,7 @@ async function renderGeneralTab(root, ctx, isStale = () => false) {
             await api.put("/api/config/settings", {
               global_proxy: proxyIn.value.trim(),
               default_skip: skipIn.value.trim(),
+              default_filename: filenameIn.value.trim(),
               max_concurrency: Number(concIn.value || 1),
               log_retention_days: Number(retDaysIn.value || 30),
               retries: Number(retriesIn.value || 4),
@@ -181,24 +229,33 @@ async function renderGeneralTab(root, ctx, isStale = () => false) {
       },
       cardHead("全局下载策略与网络代理", {
         iconName: "settings",
-        subtitle: "这些默认值会被任务级、站点级配置按优先级覆盖",
+        subtitle: "默认策略按 站点档案 → 任务覆盖 逐级继承",
       }),
       el(
         "div",
         { class: "stack xs-gap" },
         settingRow(
           "全局代理 URL",
-          "支持 HTTP / HTTPS / SOCKS；留空表示直连。",
+          "支持 HTTP / HTTPS / SOCKS，留空直连",
           el("div", { class: "input-with-btn" }, proxyIn, testProxyBtn)
         ),
         proxyStatus
       ),
-      settingRow("默认 Skip 策略", "gallery-dl 遇到已存在文件时的行为。", skipIn),
-      settingRow("最大并发下载数", "同时执行的运行数上限（1–3），保存后立即对新入队任务生效。", concIn),
-      settingRow("运行日志保留天数", "超过此天数的历史运行日志会被清理。", retDaysIn),
-      settingRow("网络重试次数", "单次请求失败后的重试上限。", retriesIn),
-      settingRow("请求超时", "单位秒，过小可能导致大文件下载失败。", timeoutIn),
-      settingRow("默认开启 ExifTool 的站点", "逗号分隔的站点名，例如 twitter, bluesky。", ppSitesIn),
+      settingRow("默认 Skip 策略", "留空按内置默认 true 处理", skipIn, {
+        tooltip: "推荐如 abort:7（连续跳过 7 个已存在文件后中止增量扫描）；可被站点档案或单次任务覆盖。",
+      }),
+      settingRow("全局默认文件名模板", "留空回退至各站点内置模板", filenameIn, {
+        tooltip: "当站点档案与任务均未设置文件名模板时生效；若全局也留空，则使用各 Extractor 的内置命名规则（如 Twitter 为 {tweet_id}_{num}.{extension}）。",
+      }),
+      settingRow("最大并发下载数", "同时运行的任务上限（1–3）", concIn, {
+        tooltip: "保存后立即对新入队任务生效；过高的并发可能触发站点限流。",
+      }),
+      settingRow("运行日志保留天数", "超期运行日志将自动清理", retDaysIn),
+      settingRow("网络重试次数", "单次请求失败后的重试上限", retriesIn),
+      settingRow("请求超时（秒）", "网络请求超时时长", timeoutIn, {
+        tooltip: "单位秒；数值过小可能导致大视频或慢速节点下载中断。",
+      }),
+      settingRow("默认开启 ExifTool 的站点", "逗号分隔，如 twitter, bluesky", ppSitesIn),
       el("div", { class: "row-actions", style: { justifyContent: "flex-end" } }, saveBtn)
     )
   );
@@ -279,7 +336,7 @@ async function renderAuthTab(root, isStale = () => false) {
         },
         cardHead("修改管理员密码", {
           iconName: "lock",
-          subtitle: "密码通过 HttpOnly Cookie 维持会话，修改后请使用新密码重新登录",
+          subtitle: "修改后请使用新密码重新登录",
         }),
         field("当前密码", curIn),
         el("div", { class: "form-grid-2" }, field("新密码", newIn), field("确认新密码", new2In)),
@@ -325,7 +382,6 @@ async function renderAuthTab(root, isStale = () => false) {
 async function renderNotificationsTab(root, isStale = () => false) {
   const data = await api.get("/api/notifications");
   if (isStale()) return;
-  // Backend schema puts telegram/feishu/bark/webhook as TOP-LEVEL keys inside data.config
   const cfg = data?.config || {};
   const logs = Array.isArray(data?.logs) ? data.logs : [];
 
@@ -335,30 +391,15 @@ async function renderNotificationsTab(root, isStale = () => false) {
   const recoverySwitch = el("input", { type: "checkbox", role: "switch", switch: true, checked: Boolean(cfg.notify_on_recovery) });
   const proxySwitch = el("input", { type: "checkbox", role: "switch", switch: true, checked: Boolean(cfg.use_proxy) });
 
-  const chState = {
-    telegram: {
-      enabled: Boolean(cfg.telegram?.enabled),
-      bot_token: cfg.telegram?.bot_token || "",
-      chat_id: cfg.telegram?.chat_id || "",
-      api_base: cfg.telegram?.api_base || "https://api.telegram.org",
-    },
-    feishu: {
-      enabled: Boolean(cfg.feishu?.enabled),
-      webhook_url: cfg.feishu?.webhook_url || "",
-      secret: cfg.feishu?.secret || "",
-    },
-    bark: {
-      enabled: Boolean(cfg.bark?.enabled),
-      server_url: cfg.bark?.server_url || "https://api.day.app",
-      device_key: cfg.bark?.device_key || "",
-      group: cfg.bark?.group || "gallery-dl",
-    },
-    webhook: {
-      enabled: Boolean(cfg.webhook?.enabled),
-      url: cfg.webhook?.url || "",
-      headers_json: cfg.webhook?.headers_json || "{}",
-    },
-  };
+  const cloneChannel = (c) => ({
+    id: String(c?.id || `ch_${Math.random().toString(36).slice(2, 10)}`),
+    type: String(c?.type || "webhook"),
+    name: String(c?.name || CHANNEL_PROVIDERS[c?.type]?.label || "通知渠道"),
+    enabled: Boolean(c?.enabled ?? true),
+    config: { ...(CHANNEL_PROVIDERS[c?.type]?.defaults || {}), ...(c?.config || {}) },
+  });
+
+  let channels = Array.isArray(cfg.channels) ? cfg.channels.map(cloneChannel) : [];
 
   function collectFullConfig() {
     return {
@@ -367,19 +408,93 @@ async function renderNotificationsTab(root, isStale = () => false) {
       notify_on_recovery: recoverySwitch.checked,
       cooldown_minutes: Number(cooldownIn.value || 0),
       use_proxy: proxySwitch.checked,
-      ...chState,
+      channels: channels.map((c) => ({
+        id: c.id,
+        type: c.type,
+        name: String(c.name || "").trim() || CHANNEL_PROVIDERS[c.type]?.label || c.type,
+        enabled: Boolean(c.enabled),
+        config: { ...c.config },
+      })),
     };
   }
 
-  function makeChannelCard(key, title, fieldsSpec) {
-    const c = chState[key];
+  const channelCountBadge = el("span", { class: "fl-badge neutral" }, `${channels.length} 个`);
+  const channelsWrap = el("div", { class: "stack sm-gap" });
+  const pickerMenu = el("div", { class: "channel-picker-menu hidden", role: "menu" });
+  const addChannelBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "fl-btn sm",
+      "aria-expanded": "false",
+    },
+    icon("plus", 14),
+    "添加通知渠道"
+  );
+  const addWrap = el("div", { class: "channel-add-wrap" }, addChannelBtn, pickerMenu);
+
+  const closePicker = () => {
+    pickerMenu.classList.add("hidden");
+    addChannelBtn.setAttribute("aria-expanded", "false");
+  };
+
+  addChannelBtn.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const nextOpen = pickerMenu.classList.contains("hidden");
+    pickerMenu.classList.toggle("hidden", !nextOpen);
+    addChannelBtn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+  });
+
+  const onDocClick = (e) => {
+    if (!addWrap.isConnected) {
+      document.removeEventListener("click", onDocClick);
+      return;
+    }
+    if (!addWrap.contains(e.target)) closePicker();
+  };
+  document.addEventListener("click", onDocClick);
+
+  for (const [typeKey, meta] of Object.entries(CHANNEL_PROVIDERS)) {
+    pickerMenu.appendChild(
+      el(
+        "button",
+        {
+          type: "button",
+          class: "channel-picker-item",
+          role: "menuitem",
+          onClick: () => {
+            closePicker();
+            const sameTypeCount = channels.filter((c) => c.type === typeKey).length;
+            const newCh = cloneChannel({
+              id: `ch_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+              type: typeKey,
+              name: sameTypeCount > 0 ? `${meta.label} #${sameTypeCount + 1}` : meta.label,
+              enabled: true,
+              config: { ...meta.defaults },
+            });
+            channels.push(newCh);
+            renderChannelsList(newCh.id);
+          },
+        },
+        el("strong", null, meta.label),
+        el("span", null, meta.desc)
+      )
+    );
+  }
+
+  function makeChannelCard(ch, autoFocus = false) {
+    const provider = CHANNEL_PROVIDERS[ch.type];
+    if (!provider) return null;
+
+    const titleTextEl = el("strong", { class: "sm" }, ch.name);
     const sw = el("input", {
       type: "checkbox",
       role: "switch",
       switch: true,
-      checked: c.enabled,
+      checked: ch.enabled,
       onChange: (e) => {
-        c.enabled = e.target.checked;
+        ch.enabled = e.target.checked;
       },
     });
     const testBtn = el(
@@ -391,11 +506,14 @@ async function renderNotificationsTab(root, isStale = () => false) {
           testBtn.disabled = true;
           try {
             const res = await api.post("/api/notifications/test", {
-              channel: key,
+              channel_id: ch.id,
               config: collectFullConfig(),
             });
             const detail = res?.results?.[0]?.detail || "";
-            toast(res?.ok ? `${title} 测试消息发送成功` : `${title} 发送失败：${detail}`, res?.ok ? "info" : "danger");
+            toast(
+              res?.ok ? `${ch.name} 测试消息发送成功` : `${ch.name} 发送失败：${detail}`,
+              res?.ok ? "info" : "danger"
+            );
             await refreshNotificationLogs();
           } catch (err) {
             toast(`测试失败：${err.message}`, "danger");
@@ -407,35 +525,89 @@ async function renderNotificationsTab(root, isStale = () => false) {
       icon("zap", 14),
       "发送测试"
     );
+    const delBtn = el(
+      "button",
+      {
+        type: "button",
+        class: "fl-btn danger subtle sm",
+        "aria-label": `删除 ${ch.name}`,
+        onClick: () => {
+          channels = channels.filter((item) => item.id !== ch.id);
+          renderChannelsList();
+        },
+      },
+      icon("trash", 14),
+      "删除"
+    );
 
-    return el(
+    const nameInput = el("input", {
+      type: "text",
+      value: ch.name || "",
+      placeholder: provider.label,
+      onInput: (e) => {
+        ch.name = e.target.value;
+        titleTextEl.textContent = ch.name.trim() || provider.label;
+      },
+    });
+
+    const configInputs = provider.fields.map((f, idx) => {
+      const inp = el("input", {
+        type: f.secret ? "password" : "text",
+        value: ch.config[f.prop] || "",
+        placeholder: f.placeholder || "",
+        onInput: (e) => {
+          ch.config[f.prop] = e.target.value;
+        },
+      });
+      return {
+        node: field(f.label, inp, f.tooltip ? { tooltip: f.tooltip } : {}),
+        inp,
+        focusTarget: idx === 0,
+      };
+    });
+
+    const card = el(
       "div",
       { class: "channel-card" },
       el(
         "div",
         { class: "channel-head" },
-        el("label", { class: "switch-inline" }, sw, el("strong", { class: "sm" }, title)),
-        testBtn
+        el(
+          "div",
+          { class: "channel-head-meta" },
+          el("label", { class: "switch-inline" }, sw, titleTextEl),
+          el("span", { class: "fl-badge neutral" }, provider.label)
+        ),
+        el("div", { class: "row-actions xs-gap" }, testBtn, delBtn)
       ),
       el(
         "div",
         { class: "channel-body" },
-        ...fieldsSpec.map((f) =>
-          field(
-            f.label,
-            el("input", {
-              type: f.secret ? "password" : "text",
-              value: c[f.prop] || "",
-              placeholder: f.placeholder || "",
-              onInput: (e) => {
-                c[f.prop] = e.target.value;
-              },
-            })
-          )
-        )
+        field("渠道名称", nameInput),
+        ...configInputs.map((x) => x.node)
       )
     );
+
+    if (autoFocus) {
+      const target = configInputs.find((x) => x.focusTarget)?.inp || nameInput;
+      requestAnimationFrame(() => target?.focus?.());
+    }
+    return card;
   }
+
+  function renderChannelsList(focusId = "") {
+    channelCountBadge.textContent = `${channels.length} 个`;
+    if (!channels.length) {
+      channelsWrap.replaceChildren(
+        emptyState("点击右上角「添加通知渠道」配置 Telegram、飞书、Bark 或 Webhook", "bell", "尚未添加通知渠道")
+      );
+      return;
+    }
+    channelsWrap.replaceChildren(
+      ...channels.map((ch) => makeChannelCard(ch, ch.id === focusId)).filter(Boolean)
+    );
+  }
+  renderChannelsList();
 
   const saveBtn = el("button", { type: "submit", class: "fl-btn accent" }, icon("save", 15), "保存通知设置");
 
@@ -447,7 +619,11 @@ async function renderNotificationsTab(root, isStale = () => false) {
         e.preventDefault();
         saveBtn.disabled = true;
         try {
-          await api.put("/api/notifications", collectFullConfig());
+          const res = await api.put("/api/notifications", collectFullConfig());
+          if (Array.isArray(res?.config?.channels)) {
+            channels = res.config.channels.map(cloneChannel);
+            renderChannelsList();
+          }
           toast("已保存告警推送配置");
         } catch (err) {
           toast(`保存失败：${err.message}`, "danger");
@@ -458,62 +634,64 @@ async function renderNotificationsTab(root, isStale = () => false) {
     },
     cardHead("告警策略与推送通道", {
       iconName: "bell",
-      subtitle: "任务失败、认证失效或部分失败时通过所选通道推送",
+      subtitle: "任务异常或恢复时按规则推送至已启用的通知渠道",
       actions: [el("label", { class: "switch-inline" }, globalEnabled, el("span", null, "启用告警推送"))],
     }),
     el(
       "div",
-      { class: "form-grid-3" },
-      field("同类型告警冷却 (分钟)", cooldownIn),
+      { class: "subsection" },
       el(
         "div",
-        { class: "field", style: { justifyContent: "flex-end" } },
-        el("label", { class: "switch-inline" }, recoverySwitch, el("span", null, "故障恢复时推送"))
+        { class: "subsection-head" },
+        el("span", { class: "subsection-title" }, icon("sliders", 15), "告警规则")
       ),
       el(
         "div",
-        { class: "field", style: { justifyContent: "flex-end" } },
-        el("label", { class: "switch-inline" }, proxySwitch, el("span", null, "推送请求走全局代理"))
+        { class: "form-grid-3" },
+        field("同类型告警冷却（分钟）", cooldownIn, {
+          tooltip: "同一任务发生同类错误时，在该时间窗口内不重复推送告警；填 0 表示每次都推送。",
+        }),
+        el(
+          "div",
+          { class: "field", style: { justifyContent: "flex-end" } },
+          el("label", { class: "switch-inline" }, recoverySwitch, el("span", null, "故障恢复时推送"))
+        ),
+        el(
+          "div",
+          { class: "field", style: { justifyContent: "flex-end" } },
+          el("label", { class: "switch-inline" }, proxySwitch, el("span", null, "推送请求走全局代理"))
+        )
+      ),
+      el(
+        "div",
+        { class: "row-actions", style: { gap: "16px", paddingTop: "4px" } },
+        el("span", { class: "muted xs" }, "触发事件："),
+        ...["auth_error", "failed", "partial"].map((evKey) =>
+          el(
+            "label",
+            { class: "switch-inline xs" },
+            el("input", {
+              type: "checkbox",
+              role: "switch",
+              switch: true,
+              checked: notifyOnSet.has(evKey),
+              onChange: (e) => {
+                if (e.target.checked) notifyOnSet.add(evKey);
+                else notifyOnSet.delete(evKey);
+              },
+            }),
+            el("span", null, evKey === "auth_error" ? "认证 / Cookie 失效" : evKey === "failed" ? "任务失败" : "部分失败")
+          )
+        )
       )
     ),
     el(
       "div",
-      { class: "fl-sub-card row-actions", style: { gap: "14px" } },
-      el("span", { class: "muted xs" }, "触发事件："),
-      ...["auth_error", "failed", "partial"].map((evKey) =>
-        el(
-          "label",
-          { class: "switch-inline xs" },
-          el("input", {
-            type: "checkbox",
-            checked: notifyOnSet.has(evKey),
-            onChange: (e) => {
-              if (e.target.checked) notifyOnSet.add(evKey);
-              else notifyOnSet.delete(evKey);
-            },
-          }),
-          el("span", null, evKey === "auth_error" ? "认证 / Cookie 失效" : evKey === "failed" ? "任务失败" : "部分失败")
-        )
-      )
+      { class: "subsection-head" },
+      el("span", { class: "subsection-title" }, icon("bell", 15), "推送渠道", channelCountBadge),
+      addWrap
     ),
-    makeChannelCard("telegram", "Telegram Bot", [
-      { prop: "bot_token", label: "Bot Token", secret: true, placeholder: "123456:ABC-DEF..." },
-      { prop: "chat_id", label: "Chat ID", placeholder: "-1001234567890" },
-      { prop: "api_base", label: "API Base URL (反代可选)", placeholder: "https://api.telegram.org" },
-    ]),
-    makeChannelCard("feishu", "飞书 / Lark 群机器人 Webhook", [
-      { prop: "webhook_url", label: "Webhook URL", placeholder: "https://open.feishu.cn/open-apis/bot/v2/hook/..." },
-      { prop: "secret", label: "签名校验密钥 (可选)", secret: true },
-    ]),
-    makeChannelCard("bark", "Bark (iOS)", [
-      { prop: "server_url", label: "服务器地址", placeholder: "https://api.day.app" },
-      { prop: "device_key", label: "Device Key", secret: true },
-      { prop: "group", label: "分组标签", placeholder: "gallery-dl" },
-    ]),
-    makeChannelCard("webhook", "自定义通用 Webhook (POST JSON)", [
-      { prop: "url", label: "目标 URL", placeholder: "https://your-webhook.example/hook" },
-      { prop: "headers_json", label: "自定义 Headers (JSON)", placeholder: '{"Authorization": "Bearer ..."}' },
-    ]),
+    channelsWrap,
     el("div", { class: "row-actions", style: { justifyContent: "flex-end" } }, saveBtn)
   );
 
@@ -562,10 +740,7 @@ async function renderNotificationsTab(root, isStale = () => false) {
 }
 
 async function renderCookiesTab(root, isStale = () => false) {
-  const [inputsRes, syncRes] = await Promise.all([
-    api.get("/api/inputs").catch(() => null),
-    api.get("/api/twitter-sync/status").catch(() => null),
-  ]);
+  const inputsRes = await api.get("/api/inputs").catch(() => null);
   if (isStale()) return;
 
   const files = Array.isArray(inputsRes?.files) ? inputsRes.files : [];
@@ -652,216 +827,12 @@ async function renderCookiesTab(root, isStale = () => false) {
         { class: "fl-card stack sm-gap" },
         cardHead("NAS 批量链接文件", {
           iconName: "folder",
-          subtitle: "位于 /data/inputs/*.txt，可在任务或即时下载中以 -i 方式引用",
+          subtitle: "管理 /data/inputs/*.txt 列表文件",
+          tooltip: "上传的 .txt 文件可在定时任务或即时下载中以 -i 方式引用。",
         }),
         el("div", { class: "file-picker-row" }, filePicker, uploadBtn),
         listEl
-      ),
-      el(
-        "section",
-        { class: "fl-card stack sm-gap" },
-        cardHead("Twitter / X 永久红心同步中心", { iconName: "activity" }),
-        el(
-          "div",
-          { class: "muted sm" },
-          syncRes?.token
-            ? `同步令牌已就绪 · 已归档 ${syncRes.count ?? 0} 条推文 ID（Archive ${syncRes.sources?.archive_sqlite ?? 0} / 磁盘 ${syncRes.sources?.disk ?? 0} / like.js ${syncRes.sources?.archive_js ?? 0} / 浏览器 ${syncRes.sources?.browser ?? 0}）`
-            : "尚未获取同步状态，可前往站点详情页管理。"
-        ),
-        el(
-          "div",
-          { class: "row-actions" },
-          el("a", { class: "fl-btn accent sm", href: "#site/twitter" }, icon("activity", 14), "前往 Twitter 站点配置"),
-          el(
-            "button",
-            {
-              type: "button",
-              class: "fl-btn sm",
-              onClick: async () => {
-                try {
-                  const res = await api.post("/api/twitter-sync/scan-disk", {});
-                  toast(`扫描完成（新增回填 ${res?.inserted ?? 0} 条，总计 ${res?.count ?? 0} 条）`);
-                  await renderCookiesTab(root, isStale);
-                } catch (err) {
-                  toast(`扫描失败：${err.message}`, "danger");
-                }
-              },
-            },
-            icon("folder", 14),
-            "扫描磁盘回填 Archive"
-          )
-        )
       )
-    )
-  );
-}
-
-async function renderRawTab(root, ctx, isStale = () => false) {
-  // Fetch raw JSON AND snapshot history from /api/config/overview
-  const [rawRes, overviewRes] = await Promise.all([
-    api.get("/api/config/raw"),
-    api.get("/api/config/overview").catch(() => null),
-  ]);
-  if (isStale()) return;
-
-  let rawText =
-    typeof rawRes === "string"
-      ? rawRes
-      : rawRes?.config_json ?? rawRes?.content ?? JSON.stringify(rawRes?.config || rawRes || {}, null, 2);
-
-  // Guard against double-encoded JSON strings
-  if (typeof rawText === "string" && rawText.trim().startsWith('"')) {
-    try {
-      const inner = JSON.parse(rawText);
-      if (typeof inner === "string") rawText = inner;
-    } catch {
-      // keep rawText
-    }
-  }
-
-  const snapshots = Array.isArray(overviewRes?.snapshots)
-    ? overviewRes.snapshots
-    : Array.isArray(rawRes?.snapshots)
-      ? rawRes.snapshots
-      : [];
-
-  const editor = el("textarea", {
-    rows: 22,
-    value: rawText,
-    style: { fontFamily: "var(--mono)", fontSize: "0.75rem" },
-  });
-  const noteIn = el("input", {
-    type: "text",
-    placeholder: "本次修改备注（可选，例如：手动编辑站点 Cookie）",
-    style: { flex: 1, minInlineSize: "200px" },
-  });
-
-  const saveBtn = el("button", { type: "button", class: "fl-btn accent" }, icon("save", 15), "保存原始配置 JSON");
-  saveBtn.addEventListener("click", async () => {
-    let parsed = null;
-    try {
-      parsed = JSON.parse(editor.value);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error("根配置必须是 JSON 对象");
-      }
-    } catch (err) {
-      toast(`JSON 格式校验失败：${err.message}`, "danger");
-      return;
-    }
-    const ok = await confirmModal({
-      title: "保存 gallery-dl 原始配置",
-      message: "保存前系统会自动生成历史快照并标准化容器运行参数。确定写入修改后的 JSON 吗？",
-      okText: "写入配置",
-    });
-    if (!ok) return;
-    saveBtn.disabled = true;
-    try {
-      await api.put("/api/config/raw", {
-        config_json: editor.value,
-        note: noteIn.value.trim() || "手动编辑 JSON 配置",
-      });
-      toast("已写入原始配置并生成历史快照");
-      await ctx?.refreshHeader?.();
-      await renderRawTab(root, ctx, isStale);
-    } catch (err) {
-      toast(`保存失败：${err.message}`, "danger");
-    } finally {
-      saveBtn.disabled = false;
-    }
-  });
-
-  const snapList = el(
-    "section",
-    { class: "fl-card stack sm-gap" },
-    cardHead(`配置历史快照 (${snapshots.length})`, { iconName: "database" }),
-    snapshots.length
-      ? el(
-          "div",
-          { class: "stack xs-gap" },
-          ...snapshots.map((s) =>
-            el(
-              "div",
-              { class: "fl-sub-card row-actions between" },
-              el(
-                "div",
-                { class: "stack xs-gap", style: { minWidth: 0 } },
-                el("strong", { class: "sm" }, `快照 #${s.id}`),
-                el("div", { class: "muted xs" }, `${fmtTimeShort(s.created_at)} · ${s.note || s.reason || "配置变更备份"}`)
-              ),
-              el(
-                "button",
-                {
-                  type: "button",
-                  class: "fl-btn sm",
-                  onClick: async () => {
-                    const ok = await confirmModal({
-                      title: "回滚历史快照",
-                      message: `确定恢复到快照 #${s.id} (${s.note || fmtTimeShort(s.created_at)}) 吗？`,
-                      okText: "恢复此版本",
-                      danger: true,
-                    });
-                    if (!ok) return;
-                    try {
-                      await api.post(`/api/config/snapshots/${encodeURIComponent(s.id)}/restore`, {});
-                      toast(`已回滚至快照 #${s.id}`);
-                      await ctx?.refreshHeader?.();
-                      await renderRawTab(root, ctx, isStale);
-                    } catch (err) {
-                      toast(`回滚失败：${err.message}`, "danger");
-                    }
-                  },
-                },
-                "恢复此版本"
-              )
-            )
-          )
-        )
-      : emptyState("暂无历史配置快照", "database", "还没有快照")
-  );
-
-  root.replaceChildren(
-    el(
-      "div",
-      { class: "stack" },
-      el(
-        "section",
-        { class: "fl-card stack sm-gap" },
-        cardHead("gallery-dl 原始 JSON 编辑器", {
-          iconName: "file-text",
-          subtitle: "直接修改 config.json；保存前会自动生成快照，可随时回滚",
-          actions: [
-            el(
-              "button",
-              {
-                type: "button",
-                class: "fl-btn sm",
-                onClick: () => {
-                  try {
-                    editor.value = JSON.stringify(JSON.parse(editor.value), null, 2);
-                    toast("已格式化 JSON");
-                  } catch (err) {
-                    toast(`JSON 解析失败：${err.message}`, "danger");
-                  }
-                },
-              },
-              "格式化"
-            ),
-            el(
-              "button",
-              {
-                type: "button",
-                class: "fl-btn sm",
-                onClick: () => copyText(editor.value, "已复制完整配置 JSON"),
-              },
-              icon("copy", 14),
-              "复制"
-            ),
-          ],
-        }),
-        editor,
-        el("div", { class: "row-actions between" }, noteIn, saveBtn)
-      ),
-      snapList
     )
   );
 }

@@ -22,11 +22,23 @@ from app.config_manager import (
     get_site_icon_configs,
     load_global_config,
     redact_text,
+    resolve_archive_path,
     summarize_sites,
     synthesize_runtime_config,
+    validate_archive_name,
     validate_input_filename,
 )
 from app.db import Database, get_data_dir
+from app.site_profiles import (
+    ensure_site_profiles_migrated,
+    list_site_profiles,
+    parse_dedup_profile_ids,
+    parse_site_profiles_map,
+    resolve_extra_dedup_profiles,
+    resolve_profile_archive_name,
+    resolve_profiles_for_run,
+)
+from app.site_schema import get_extractor_builtin_defaults, get_site_schema
 
 SITE_DOMAINS: dict[str, list[str]] = {
     "twitter": ["twitter.com", "x.com"],
@@ -395,6 +407,98 @@ def compute_sites_health(
     return items
 
 
+def compute_profiles_overview(
+    db: Database,
+    conf: dict[str, Any],
+    settings: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Aggregate all site_profiles with credential summary, schema, bound tasks, and site health."""
+    profiles = list_site_profiles(db)
+    health_items = compute_sites_health(db, conf, settings)
+    health_by_site = {str(h["site"]): h for h in health_items}
+
+    default_id_by_site: dict[str, int] = {}
+    for p in profiles:
+        if p["site"] not in default_id_by_site or p["is_default"]:
+            default_id_by_site[p["site"]] = p["id"]
+
+    with db.session() as conn:
+        task_rows = conn.execute(
+            "SELECT id, name, urls_json, input_file, site_profiles_json FROM tasks ORDER BY id ASC"
+        ).fetchall()
+
+    known_sites = list({p["site"] for p in profiles})
+    tasks_by_pid: dict[int, list[tuple[int, str]]] = {}
+    for tr in task_rows:
+        urls = json.loads(tr["urls_json"]) if tr["urls_json"] else []
+        tkeys = tr.keys()
+        inp = tr["input_file"] if "input_file" in tkeys else ""
+        sp_map = parse_site_profiles_map(tr["site_profiles_json"]) if "site_profiles_json" in tkeys else {}
+        matched = match_sites(urls, known_sites=known_sites, input_file=inp or "")
+        for s_key in matched:
+            pid = sp_map.get(s_key) or default_id_by_site.get(s_key)
+            if pid:
+                tasks_by_pid.setdefault(pid, []).append((int(tr["id"]), str(tr["name"])))
+
+    out: list[dict[str, Any]] = []
+    for p in profiles:
+        site_key = p["site"]
+        sh = health_by_site.get(site_key, {})
+        bound = tasks_by_pid.get(p["id"], [])
+        seen_tids: set[int] = set()
+        task_ids: list[int] = []
+        task_names: list[str] = []
+        for tid, tname in bound:
+            if tid not in seen_tids:
+                seen_tids.add(tid)
+                task_ids.append(tid)
+                task_names.append(tname)
+        out.append(
+            {
+                "id": p["id"],
+                "site": site_key,
+                "name": p["name"],
+                "is_default": p["is_default"],
+                "domains": get_site_domains(site_key),
+                "cookie_count": p["cookie_count"],
+                "cookie_keys": p["cookie_keys"],
+                "has_password": p["has_password"],
+                "has_api_key": p["has_api_key"],
+                "has_refresh_token": p["has_refresh_token"],
+                "username": p["username"],
+                "user_id": p["user_id"],
+                "auth_fields": p["auth_fields"],
+                "has_credentials": p["has_credentials"],
+                "skip": p["skip"],
+                "filename": p["filename"],
+                "site_options": p["site_options"],
+                "postprocess_enabled": p["postprocess_enabled"],
+                "postprocess_config": p["postprocess_config"],
+                "postprocess_preview": p["postprocess_preview"],
+                "icon_config": p["icon_config"],
+                "archive_name": p["archive_name"],
+                "effective_archive_name": p["effective_archive_name"],
+                "account_id": p["account_id"],
+                "account_handle": p["account_handle"],
+                "notes": p["notes"],
+                "schema": p["schema"],
+                "task_ids": task_ids,
+                "task_names": task_names,
+                "last_run_at": sh.get("last_run_at"),
+                "last_run_id": sh.get("last_run_id"),
+                "last_status": sh.get("last_status"),
+                "last_success_at": sh.get("last_success_at"),
+                "last_auth_error_at": sh.get("last_auth_error_at"),
+                "last_auth_error_run_id": sh.get("last_auth_error_run_id"),
+                "last_auth_error_summary": sh.get("last_auth_error_summary", ""),
+                "health": sh.get("health", "unknown"),
+                "created_at": p["created_at"],
+                "updated_at": p["updated_at"],
+            }
+        )
+    return out
+
+
 def _mask_proxy_credentials(proxy_url: str) -> str:
     if "://" not in proxy_url or "@" not in proxy_url:
         return proxy_url
@@ -458,6 +562,9 @@ def compute_effective_config(db: Database, body: dict[str, Any]) -> dict[str, An
         "extra_args": "",
         "use_archive": False,
         "archive_backfill": False,
+        "archive_name": "",
+        "archive_dedup_profiles": [],
+        "site_profiles": {},
         "postprocess_mode": "inherit",
         "postprocess_date_field": "",
         "postprocess_command": "",
@@ -482,6 +589,11 @@ def compute_effective_config(db: Database, body: dict[str, Any]) -> dict[str, An
                     "extra_args": trow["extra_args"],
                     "use_archive": bool(trow["use_archive"]),
                     "archive_backfill": bool(trow["archive_backfill"]) if "archive_backfill" in tkeys else False,
+                    "archive_name": trow["archive_name"] if "archive_name" in tkeys else "",
+                    "archive_dedup_profiles": parse_dedup_profile_ids(trow["archive_dedup_profiles_json"])
+                    if "archive_dedup_profiles_json" in tkeys
+                    else [],
+                    "site_profiles": parse_site_profiles_map(trow["site_profiles_json"]) if "site_profiles_json" in tkeys else {},
                     "postprocess_mode": trow["postprocess_mode"],
                     "postprocess_date_field": trow["postprocess_date_field"] if "postprocess_date_field" in tkeys else "",
                     "postprocess_command": trow["postprocess_command"] if "postprocess_command" in tkeys else "",
@@ -498,6 +610,7 @@ def compute_effective_config(db: Database, body: dict[str, Any]) -> dict[str, An
         "skip_mode",
         "filename_format",
         "extra_args",
+        "archive_name",
         "postprocess_mode",
         "postprocess_date_field",
         "postprocess_command",
@@ -507,9 +620,44 @@ def compute_effective_config(db: Database, body: dict[str, Any]) -> dict[str, An
     for bkey in ("use_archive", "archive_backfill", "simulate"):
         if bkey in body:
             opts[bkey] = bool(body[bkey])
+    if "site_profiles" in body:
+        opts["site_profiles"] = parse_site_profiles_map(body.get("site_profiles"))
+    if "archive_dedup_profiles" in body:
+        opts["archive_dedup_profiles"] = parse_dedup_profile_ids(body.get("archive_dedup_profiles"))
 
     input_file = validate_input_filename(opts["input_file"]) if opts["input_file"] else ""
-    archive_path = str(get_data_dir() / "archive.sqlite3")
+    selected_profiles = parse_site_profiles_map(opts["site_profiles"])
+    resolved_profiles = resolve_profiles_for_run(db, selected_profiles)
+
+    extractor_base = base_conf.get("extractor") if isinstance(base_conf.get("extractor"), dict) else {}
+    known_sites = sorted(
+        {k for k, v in extractor_base.items() if isinstance(v, dict)} | set(resolved_profiles.keys())
+    )
+    matched_sites = match_sites(
+        opts["urls"],
+        known_sites=known_sites,
+        input_file=input_file,
+    )
+
+    eff_archive_name = opts["archive_name"]
+    archive_source = "task" if eff_archive_name else "default"
+    if not eff_archive_name:
+        for s in matched_sites:
+            prof = resolved_profiles.get(s)
+            if prof:
+                eff_archive_name = resolve_profile_archive_name(prof)
+                if eff_archive_name != "archive.sqlite3" or prof.get("archive_name"):
+                    archive_source = f"site:{s}"
+                break
+    eff_archive_name = eff_archive_name or "archive.sqlite3"
+    archive_path = resolve_archive_path(eff_archive_name, get_data_dir())
+    extra_dedup_profiles = resolve_extra_dedup_profiles(
+        db,
+        parse_dedup_profile_ids(opts.get("archive_dedup_profiles")),
+        matched_sites=matched_sites,
+        primary_profiles=resolved_profiles,
+        target_archive_name=eff_archive_name,
+    )
 
     runtime_conf = synthesize_runtime_config(
         base_conf,
@@ -527,14 +675,8 @@ def compute_effective_config(db: Database, body: dict[str, Any]) -> dict[str, An
         postprocess_command=opts["postprocess_command"],
         postprocess_default_sites=settings["postprocess_default_sites"],
         postprocess_site_configs=settings.get("postprocess_site_configs"),
+        site_profiles=resolved_profiles,
         download_dir=get_download_dir(),
-    )
-
-    extractor_base = base_conf.get("extractor") if isinstance(base_conf.get("extractor"), dict) else {}
-    matched_sites = match_sites(
-        opts["urls"],
-        known_sites=[k for k, v in extractor_base.items() if isinstance(v, dict)],
-        input_file=input_file,
     )
 
     # Resolve inheritance metadata for each option
@@ -547,37 +689,96 @@ def compute_effective_config(db: Database, body: dict[str, Any]) -> dict[str, An
         g_proxy = settings["global_proxy"].strip()
         proxy_field = {"value": _mask_proxy_credentials(g_proxy), "source": "global" if g_proxy else "direct"}
 
+    def _site_cfg_for(site_key: str) -> dict[str, Any]:
+        prof = resolved_profiles.get(site_key)
+        if prof and isinstance(prof.get("config"), dict):
+            return prof["config"]
+        sc = extractor_base.get(site_key)
+        return sc if isinstance(sc, dict) else {}
+
+    primary_site = matched_sites[0] if len(matched_sites) == 1 else ""
+    primary_builtin = get_extractor_builtin_defaults(primary_site)
+    primary_prof = resolved_profiles.get(primary_site) if primary_site else (
+        resolved_profiles.get(matched_sites[0]) if matched_sites else None
+    )
+    prof_label = (
+        f"档案 ({primary_prof['site']}:{primary_prof['name']})"
+        if primary_prof
+        else (f"站点 ({matched_sites[0]})" if matched_sites else "站点档案")
+    )
+
+    # 1. Skip (4-tier: task -> profile -> global -> builtin)
+    global_skip = extractor_base.get("skip")
+    global_skip_str = str(global_skip) if global_skip not in ("", None) else ""
+    prof_skip_str = ""
+    prof_skip_site = ""
+    for s in matched_sites:
+        sc = _site_cfg_for(s)
+        if "skip" in sc and sc["skip"] not in ("", None):
+            prof_skip_str = str(sc["skip"])
+            prof_skip_site = s
+            break
     if opts["skip_mode"]:
+        eff_skip_str = str(runtime_conf["extractor"].get("skip", opts["skip_mode"]))
         skip_field = {"value": runtime_conf["extractor"].get("skip", opts["skip_mode"]), "source": "task"}
+        skip_eff_tier = "task"
+        skip_src_label = "任务覆盖"
+    elif prof_skip_str:
+        eff_skip_str = prof_skip_str
+        skip_field = {"value": prof_skip_str, "source": f"site:{prof_skip_site}"}
+        skip_eff_tier = "profile"
+        p_obj = resolved_profiles.get(prof_skip_site)
+        skip_src_label = f"档案 ({prof_skip_site}:{p_obj['name']})" if p_obj else f"站点 ({prof_skip_site})"
+    elif global_skip_str:
+        eff_skip_str = global_skip_str
+        skip_field = {"value": global_skip_str, "source": "global"}
+        skip_eff_tier = "global"
+        skip_src_label = "全局设置"
     else:
-        skip_val: Any = None
-        skip_src = "default"
-        for s in matched_sites:
-            sc = extractor_base.get(s)
-            if isinstance(sc, dict) and "skip" in sc and sc["skip"] not in ("", None):
-                skip_val = sc["skip"]
-                skip_src = f"site:{s}"
-                break
-        if skip_src == "default" and "skip" in extractor_base and extractor_base["skip"] not in ("", None):
-            skip_val = extractor_base["skip"]
-            skip_src = "global"
-        skip_field = {"value": skip_val if skip_val is not None else "true (gallery-dl 默认)", "source": skip_src}
+        eff_skip_str = primary_builtin["skip"]
+        skip_field = {"value": "true (gallery-dl 默认)", "source": "default"}
+        skip_eff_tier = "builtin"
+        skip_src_label = "gallery-dl 内置"
+
+    # 2. Filename (4-tier: task -> profile -> global -> builtin)
+    global_fn = str(extractor_base.get("filename") or "")
+    prof_fn_str = ""
+    prof_fn_site = ""
+    for s in matched_sites:
+        sc = _site_cfg_for(s)
+        if sc.get("filename"):
+            prof_fn_str = str(sc["filename"])
+            prof_fn_site = s
+            break
+    if len(matched_sites) == 1:
+        builtin_fn_display = primary_builtin["filename"]
+    elif len(matched_sites) > 1:
+        first_fn = get_extractor_builtin_defaults(matched_sites[0])["filename"]
+        builtin_fn_display = f"按各站点内置 (如 {matched_sites[0]}: {first_fn})"
+    else:
+        builtin_fn_display = primary_builtin["filename"]
 
     if opts["filename_format"]:
-        filename_field = {"value": opts["filename_format"], "source": "task"}
+        eff_fn_str = opts["filename_format"]
+        filename_field = {"value": eff_fn_str, "source": "task"}
+        fn_eff_tier = "task"
+        fn_src_label = "任务覆盖"
+    elif prof_fn_str:
+        eff_fn_str = prof_fn_str
+        filename_field = {"value": eff_fn_str, "source": f"site:{prof_fn_site}"}
+        fn_eff_tier = "profile"
+        p_obj = resolved_profiles.get(prof_fn_site)
+        fn_src_label = f"档案 ({prof_fn_site}:{p_obj['name']})" if p_obj else f"站点 ({prof_fn_site})"
+    elif global_fn:
+        eff_fn_str = global_fn
+        filename_field = {"value": eff_fn_str, "source": "global"}
+        fn_eff_tier = "global"
+        fn_src_label = "全局设置"
     else:
-        fn_val: Any = ""
-        fn_src = "default"
-        for s in matched_sites:
-            sc = extractor_base.get(s)
-            if isinstance(sc, dict) and sc.get("filename"):
-                fn_val = sc["filename"]
-                fn_src = f"site:{s}"
-                break
-        if fn_src == "default" and extractor_base.get("filename"):
-            fn_val = extractor_base["filename"]
-            fn_src = "global"
-        filename_field = {"value": fn_val or "站点默认模板", "source": fn_src}
+        eff_fn_str = builtin_fn_display
+        filename_field = {"value": eff_fn_str, "source": "default"}
+        fn_eff_tier = "builtin"
+        fn_src_label = f"gallery-dl 内置 ({primary_site})" if primary_site else "gallery-dl 内置"
 
     pp_mode = opts["postprocess_mode"] or "inherit"
     postprocess_items: list[dict[str, str]] = []
@@ -589,9 +790,13 @@ def compute_effective_config(db: Database, body: dict[str, Any]) -> dict[str, An
         postprocess_items.append({"site": "*", "mode": "custom", "exec_command": prev["exec_command"], "source": "task"})
     elif pp_mode == "inherit":
         site_cfgs = settings.get("postprocess_site_configs") or {}
-        target_sites = matched_sites if matched_sites else list(site_cfgs.keys())
+        target_sites = matched_sites if matched_sites else list(resolved_profiles.keys() or site_cfgs.keys())
         for s in target_sites:
-            ncfg = _normalize_site_pp_cfg(site_cfgs.get(s), enabled_default=(s in settings["postprocess_default_sites"]))
+            prof = resolved_profiles.get(s)
+            if prof is not None:
+                ncfg = _normalize_site_pp_cfg(prof.get("postprocess_config"))
+            else:
+                ncfg = _normalize_site_pp_cfg(site_cfgs.get(s), enabled_default=(s in settings["postprocess_default_sites"]))
             if not ncfg["enabled"]:
                 continue
             prev = describe_postprocess_preview(
@@ -635,6 +840,196 @@ def compute_effective_config(db: Database, body: dict[str, Any]) -> dict[str, An
     conf_json = redact_text(json.dumps(redacted_conf, ensure_ascii=False, indent=2), secrets)
     cmd_str = redact_text(cmd_str, secrets)
 
+    # Build 4-tier / N-tier inheritance chains for UI transparency
+    g_proxy_masked = _mask_proxy_credentials(settings["global_proxy"].strip()) if settings["global_proxy"].strip() else ""
+    if proxy_mode == "direct":
+        proxy_eff = "直连（绕过代理）"
+        proxy_eff_tier = "task"
+        proxy_src_label = "任务强制直连"
+        proxy_task_val = "直连（绕过代理）"
+    elif proxy_mode == "custom":
+        proxy_eff = _mask_proxy_credentials(opts["proxy_url"]) or "未填写（将直连）"
+        proxy_eff_tier = "task"
+        proxy_src_label = "任务覆盖"
+        proxy_task_val = proxy_eff
+    elif g_proxy_masked:
+        proxy_eff = g_proxy_masked
+        proxy_eff_tier = "global"
+        proxy_src_label = "全局设置"
+        proxy_task_val = ""
+    else:
+        proxy_eff = primary_builtin["proxy"]
+        proxy_eff_tier = "builtin"
+        proxy_src_label = "gallery-dl 内置"
+        proxy_task_val = ""
+
+    dir_builtin_str = (
+        f"/gallery-dl/{primary_builtin['directory_display']}"
+        if primary_site
+        else f"/gallery-dl/{primary_builtin['directory_display']}"
+    )
+    if opts["subdir"]:
+        subdir_eff = f"/gallery-dl/{opts['subdir']}/{primary_builtin['directory_display']}" if primary_site else f"/gallery-dl/{opts['subdir']}"
+        subdir_eff_tier = "task"
+        subdir_src_label = "任务覆盖"
+    else:
+        subdir_eff = dir_builtin_str
+        subdir_eff_tier = "builtin"
+        subdir_src_label = f"gallery-dl 内置 ({primary_site})" if primary_site else "gallery-dl 通用内置"
+
+    prof_arch_val = ""
+    if primary_prof and (primary_prof.get("archive_name") or not primary_prof.get("is_default")):
+        prof_arch_val = resolve_profile_archive_name(primary_prof)
+    if not opts["use_archive"]:
+        arch_eff = "未启用"
+        arch_eff_tier = "builtin"
+        arch_src_label = "Archive 未开启"
+    elif opts["archive_name"]:
+        arch_eff = f"/data/{eff_archive_name}"
+        arch_eff_tier = "task"
+        arch_src_label = "任务覆盖"
+    elif archive_source.startswith("site:"):
+        arch_eff = f"/data/{eff_archive_name}"
+        arch_eff_tier = "profile"
+        p_arch_obj = resolved_profiles.get(archive_source.split(":", 1)[1])
+        arch_src_label = f"档案 ({p_arch_obj['site']}:{p_arch_obj['name']})" if p_arch_obj else archive_source
+    else:
+        arch_eff = f"/data/{eff_archive_name}"
+        arch_eff_tier = "builtin"
+        arch_src_label = "默认共用库"
+
+    prof_pp_summary = ""
+    if primary_prof:
+        pp_c = primary_prof.get("postprocess_config") or {}
+        prof_pp_summary = f"{'启用' if pp_c.get('enabled') else '关闭'} ({pp_c.get('mode', 'builtin')})"
+    if pp_mode == "disabled":
+        pp_eff = "强制禁用"
+        pp_eff_tier = "task"
+        pp_src_label = "任务覆盖"
+        pp_task_val = "强制禁用"
+    elif pp_mode in ("enabled", "custom"):
+        pp_eff = postprocess_items[0]["exec_command"] if postprocess_items else pp_mode
+        pp_eff_tier = "task"
+        pp_src_label = "任务覆盖"
+        pp_task_val = pp_mode
+    elif postprocess_items:
+        pp_eff = ", ".join(f"{it['site']}({it['mode']})" for it in postprocess_items)
+        pp_eff_tier = "profile"
+        pp_src_label = prof_label if primary_prof else "站点默认"
+        pp_task_val = ""
+    else:
+        pp_eff = "不执行后处理"
+        pp_eff_tier = "builtin"
+        pp_src_label = "gallery-dl 内置"
+        pp_task_val = ""
+
+    builtin_fn_tier_label = f"gallery-dl 内置 ({primary_site})" if primary_site else "gallery-dl 内置"
+    chains: list[dict[str, Any]] = [
+        {
+            "key": "filename",
+            "label": "文件名模板",
+            "effective": eff_fn_str,
+            "effective_source": fn_eff_tier,
+            "effective_source_label": fn_src_label,
+            "tiers": [
+                {"tier": "task", "label": "任务覆盖", "value": opts["filename_format"], "is_set": bool(opts["filename_format"]), "active": fn_eff_tier == "task"},
+                {"tier": "profile", "label": prof_label, "value": prof_fn_str, "is_set": bool(prof_fn_str), "active": fn_eff_tier == "profile"},
+                {"tier": "global", "label": "全局设置", "value": global_fn, "is_set": bool(global_fn), "active": fn_eff_tier == "global"},
+                {"tier": "builtin", "label": builtin_fn_tier_label, "value": builtin_fn_display, "is_set": True, "active": fn_eff_tier == "builtin"},
+            ],
+        },
+        {
+            "key": "skip",
+            "label": "Skip 增量策略",
+            "effective": eff_skip_str,
+            "effective_source": skip_eff_tier,
+            "effective_source_label": skip_src_label,
+            "tiers": [
+                {"tier": "task", "label": "任务覆盖", "value": opts["skip_mode"], "is_set": bool(opts["skip_mode"]), "active": skip_eff_tier == "task"},
+                {"tier": "profile", "label": prof_label, "value": prof_skip_str, "is_set": bool(prof_skip_str), "active": skip_eff_tier == "profile"},
+                {"tier": "global", "label": "全局设置", "value": global_skip_str, "is_set": bool(global_skip_str), "active": skip_eff_tier == "global"},
+                {"tier": "builtin", "label": "gallery-dl 内置", "value": primary_builtin["skip"], "is_set": True, "active": skip_eff_tier == "builtin"},
+            ],
+        },
+        {
+            "key": "proxy",
+            "label": "网络代理",
+            "effective": proxy_eff,
+            "effective_source": proxy_eff_tier,
+            "effective_source_label": proxy_src_label,
+            "tiers": [
+                {"tier": "task", "label": "任务覆盖", "value": proxy_task_val, "is_set": bool(proxy_task_val), "active": proxy_eff_tier == "task"},
+                {"tier": "global", "label": "全局设置", "value": g_proxy_masked, "is_set": bool(g_proxy_masked), "active": proxy_eff_tier == "global"},
+                {"tier": "builtin", "label": "gallery-dl 内置", "value": primary_builtin["proxy"], "is_set": True, "active": proxy_eff_tier == "builtin"},
+            ],
+        },
+        {
+            "key": "subdir",
+            "label": "下载目录结构",
+            "effective": subdir_eff,
+            "effective_source": subdir_eff_tier,
+            "effective_source_label": subdir_src_label,
+            "tiers": [
+                {"tier": "task", "label": "任务子目录", "value": opts["subdir"], "is_set": bool(opts["subdir"]), "active": subdir_eff_tier == "task"},
+                {"tier": "builtin", "label": "gallery-dl 内置路径", "value": dir_builtin_str, "is_set": True, "active": subdir_eff_tier == "builtin"},
+            ],
+        },
+        {
+            "key": "archive",
+            "label": "Archive 去重库",
+            "effective": arch_eff,
+            "effective_source": arch_eff_tier,
+            "effective_source_label": arch_src_label,
+            "tiers": [
+                {"tier": "task", "label": "任务覆盖", "value": opts["archive_name"], "is_set": bool(opts["archive_name"]), "active": arch_eff_tier == "task"},
+                {"tier": "profile", "label": prof_label, "value": prof_arch_val, "is_set": bool(prof_arch_val), "active": arch_eff_tier == "profile"},
+                {"tier": "builtin", "label": "默认共用库", "value": "archive.sqlite3", "is_set": True, "active": arch_eff_tier == "builtin"},
+            ],
+        },
+        {
+            "key": "postprocess",
+            "label": "ExifTool 后处理",
+            "effective": pp_eff,
+            "effective_source": pp_eff_tier,
+            "effective_source_label": pp_src_label,
+            "tiers": [
+                {"tier": "task", "label": "任务覆盖", "value": pp_task_val, "is_set": bool(pp_task_val), "active": pp_eff_tier == "task"},
+                {"tier": "profile", "label": prof_label, "value": prof_pp_summary, "is_set": bool(prof_pp_summary and primary_prof and (primary_prof.get("postprocess_config") or {}).get("enabled")), "active": pp_eff_tier == "profile"},
+                {"tier": "builtin", "label": "gallery-dl 内置", "value": "不执行后处理", "is_set": True, "active": pp_eff_tier == "builtin"},
+            ],
+        },
+    ]
+
+    site_options_resolved: list[dict[str, Any]] = []
+    for s in matched_sites:
+        s_schema = get_site_schema(s)
+        s_opts = s_schema.get("site_options") or []
+        if not s_opts:
+            continue
+        sc = _site_cfg_for(s)
+        s_prof = resolved_profiles.get(s)
+        resolved_opt_items: list[dict[str, Any]] = []
+        for opt in s_opts:
+            ok_key = opt["key"]
+            has_override = ok_key in sc and sc[ok_key] not in ("", None)
+            default_val = opt.get("default")
+            resolved_opt_items.append(
+                {
+                    "key": ok_key,
+                    "label": opt.get("label", ok_key),
+                    "value": sc[ok_key] if has_override else default_val,
+                    "default": default_val,
+                    "source": "profile" if has_override else "builtin",
+                }
+            )
+        site_options_resolved.append(
+            {
+                "site": s,
+                "profile_name": s_prof["name"] if s_prof else "默认",
+                "options": resolved_opt_items,
+            }
+        )
+
     return {
         "command": cmd_str,
         "base_directory": str(runtime_conf["extractor"].get("base-directory", "")),
@@ -648,10 +1043,35 @@ def compute_effective_config(db: Database, body: dict[str, Any]) -> dict[str, An
                 "value": bool(opts["use_archive"]),
                 "backfill": bool(opts["use_archive"] and opts["archive_backfill"]),
                 "path": archive_path if opts["use_archive"] else "",
+                "archive_name": eff_archive_name,
+                "source": archive_source,
+                "dedup_profiles": [
+                    {
+                        "id": p["id"],
+                        "site": p["site"],
+                        "name": p["name"],
+                        "archive_name": resolve_profile_archive_name(p),
+                    }
+                    for p in extra_dedup_profiles
+                ],
             },
             "postprocess": postprocess_items,
         },
+        "chains": chains,
+        "site_options_resolved": site_options_resolved,
+        "builtin_defaults": primary_builtin,
         "sites": matched_sites,
+        "resolved_profiles": {
+            s: {
+                "id": resolved_profiles[s]["id"],
+                "name": resolved_profiles[s]["name"],
+                "is_default": resolved_profiles[s]["is_default"],
+                "archive_name": resolved_profiles[s]["archive_name"],
+                "effective_archive_name": resolve_profile_archive_name(resolved_profiles[s]),
+            }
+            for s in matched_sites
+            if s in resolved_profiles
+        },
         "config_json": conf_json,
     }
 

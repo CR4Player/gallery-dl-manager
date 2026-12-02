@@ -515,7 +515,7 @@ export async function renderRuns(container, route, ctx) {
       pageHead({
         eyebrow: "Activity log",
         title: "运行与日志",
-        subtitle: "主从双栏视图 · 虚拟化日志滚动 · SSE 实时推送",
+        subtitle: "运行记录列表与实时日志流",
         actions: [
           el(
             "button",

@@ -180,6 +180,8 @@ export async function renderTasks(container, _route, ctx) {
       getContextUrls: () => urlsIn.value,
       getInputFile: () => inputSel.value,
     });
+    urlsIn.addEventListener("input", () => optCtrl.refreshPreview());
+    inputSel.addEventListener("change", () => optCtrl.refreshPreview());
 
     const updateCronPreview = debounce(async () => {
       const expr = cronIn.value.trim();
@@ -619,7 +621,7 @@ export async function renderTasks(container, _route, ctx) {
     pageHead({
       eyebrow: "Scheduler",
       title: "定时任务",
-      subtitle: "基于 Cron 自动调度下载，支持批量启停、模拟试跑与精细配置覆盖",
+      subtitle: "Cron 自动调度、批量管理与独立参数覆盖",
       actions: [
         el(
           "button",

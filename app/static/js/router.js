@@ -20,8 +20,14 @@ export function parseHash(rawHash = location.hash) {
   if (segs[0] === "sites") {
     return { view: "sites", nav: "sites", params };
   }
+  if (segs[0] === "site" && segs[1] === "profile" && segs[2]) {
+    return { view: "site-detail", nav: "sites", profileId: segs[2], params };
+  }
   if (segs[0] === "site" && segs[1]) {
     return { view: "site-detail", nav: "sites", site: segs[1], params };
+  }
+  if (segs[0] === "twitter-sync") {
+    return { view: "twitter-sync", nav: "twitter-sync", params };
   }
   if (segs[0] === "settings") {
     return { view: "settings", nav: "settings", tab: segs[1] || "general", params };

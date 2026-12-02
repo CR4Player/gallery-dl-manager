@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     extra_args TEXT NOT NULL DEFAULT '',
     use_archive INTEGER NOT NULL DEFAULT 0,
     archive_backfill INTEGER NOT NULL DEFAULT 0,
+    archive_dedup_profiles_json TEXT NOT NULL DEFAULT '[]',
     filename_format TEXT NOT NULL DEFAULT '',
     input_file TEXT NOT NULL DEFAULT '',
     postprocess_mode TEXT NOT NULL DEFAULT 'inherit',
@@ -113,10 +114,34 @@ CREATE TABLE IF NOT EXISTS twitter_liked_ids (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS twitter_profile_liked_ids (
+    profile_id INTEGER NOT NULL,
+    tweet_id TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'browser',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, tweet_id)
+);
+
 CREATE TABLE IF NOT EXISTS alert_states (
     alert_key TEXT PRIMARY KEY,
     read_at TEXT NOT NULL DEFAULT '',
     dismissed_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS site_profiles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    site TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '默认档案',
+    is_default INTEGER NOT NULL DEFAULT 0,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    postprocess_json TEXT NOT NULL DEFAULT '{}',
+    icon_json TEXT NOT NULL DEFAULT '{}',
+    archive_name TEXT NOT NULL DEFAULT '',
+    account_id TEXT NOT NULL DEFAULT '',
+    account_handle TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_runs_created_at ON runs(created_at DESC);
@@ -124,6 +149,8 @@ CREATE INDEX IF NOT EXISTS idx_runs_task_id ON runs(task_id);
 CREATE INDEX IF NOT EXISTS idx_run_files_run_id ON run_files(run_id);
 CREATE INDEX IF NOT EXISTS idx_notification_logs_created_at ON notification_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_twitter_liked_ids_source ON twitter_liked_ids(source);
+CREATE INDEX IF NOT EXISTS idx_tw_prof_liked_source ON twitter_profile_liked_ids(profile_id, source);
+CREATE INDEX IF NOT EXISTS idx_site_profiles_site ON site_profiles(site);
 """
 
 
@@ -168,6 +195,17 @@ class Database:
                 conn.execute("ALTER TABLE tasks ADD COLUMN archive_backfill INTEGER NOT NULL DEFAULT 0")
             if "input_file" not in cols:
                 conn.execute("ALTER TABLE tasks ADD COLUMN input_file TEXT NOT NULL DEFAULT ''")
+            if "site_profiles_json" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN site_profiles_json TEXT NOT NULL DEFAULT '{}'")
+            if "archive_name" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN archive_name TEXT NOT NULL DEFAULT ''")
+            if "archive_dedup_profiles_json" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN archive_dedup_profiles_json TEXT NOT NULL DEFAULT '[]'")
+            sp_cols = {r["name"] for r in conn.execute("PRAGMA table_info(site_profiles)").fetchall()}
+            if "account_id" not in sp_cols:
+                conn.execute("ALTER TABLE site_profiles ADD COLUMN account_id TEXT NOT NULL DEFAULT ''")
+            if "account_handle" not in sp_cols:
+                conn.execute("ALTER TABLE site_profiles ADD COLUMN account_handle TEXT NOT NULL DEFAULT ''")
             run_cols = {r["name"] for r in conn.execute("PRAGMA table_info(runs)").fetchall()}
             if "adhoc_opts_json" not in run_cols:
                 conn.execute("ALTER TABLE runs ADD COLUMN adhoc_opts_json TEXT NOT NULL DEFAULT ''")
