@@ -38,8 +38,8 @@ export async function renderActivity(container, _route, ctx) {
     page.appendChild(
       pageHead({
         eyebrow: "Control Center",
-        title: "动态总览",
-        subtitle: `Archive 去重条目 ${storage.archive_entries ?? 0} · Twitter 红心库 ${storage.twitter_sync_ids ?? 0} · NAS 列表 ${storage.input_files_count ?? 0}`,
+        title: "总览",
+        subtitle: `Archive 去重条目 ${storage.archive_entries ?? 0} · X / Twitter 收藏 ${storage.twitter_sync_ids ?? 0} · NAS 列表 ${storage.input_files_count ?? 0}`,
         actions: [
           el("button", { type: "button", class: "fl-btn sm", onClick: loadAndRender }, icon("refresh", 14), el("span", null, "刷新状态")),
           el("button", { type: "button", class: "fl-btn accent sm", onClick: () => ctx?.openNewDownload?.() }, icon("plus", 14), el("span", null, "新建下载")),
@@ -192,7 +192,7 @@ export async function renderActivity(container, _route, ctx) {
                   if (!ok) return;
                   try {
                     await api.post(`/api/runs/${r.id}/cancel`, {});
-                    toast(`已确认：已请求中止 Run #${r.id}`, "ok");
+                    toast(`已请求中止 Run #${r.id}`, "ok");
                     loadAndRender();
                   } catch (err) {
                     toast(`中止失败：${err.message}`, "danger");
@@ -222,7 +222,7 @@ export async function renderActivity(container, _route, ctx) {
       })
     );
     if (!upcoming.length) {
-      upCard.appendChild(emptyState("暂无已启用的定时任务", "calendar", "没有排程"));
+      upCard.appendChild(emptyState("还没有启用的计划任务", "calendar", "没有排程"));
     } else {
       for (const t of upcoming.slice(0, 6)) {
         upCard.appendChild(
@@ -251,9 +251,9 @@ export async function renderActivity(container, _route, ctx) {
                   try {
                     const res = await api.post(`/api/tasks/${t.id}/run`, { simulate: false });
                     if (res?.already_active) {
-                      toast(`已确认：任务已在运行或排队中 (Run #${res.run_id})`, "ok");
+                      toast(`任务已在运行或排队中 (Run #${res.run_id})`, "ok");
                     } else {
-                      toast(res?.run_id ? `已确认：已触发运行 Run #${res.run_id}` : "已确认：已加入运行队列", "ok");
+                      toast(res?.run_id ? `已触发运行 Run #${res.run_id}` : "已加入运行队列", "ok");
                     }
                     if (res?.run_id) {
                       navigate(`#runs/${res.run_id}`);
@@ -326,7 +326,7 @@ export async function renderActivity(container, _route, ctx) {
       })
     );
     if (!recentRuns.length) {
-      recentCard.appendChild(emptyState("暂无历史运行记录", "terminal", "还没有运行数据"));
+      recentCard.appendChild(emptyState("还没有历史下载记录", "terminal", "还没有运行数据"));
     } else {
       for (const r of recentRuns.slice(0, 7)) {
         recentCard.appendChild(

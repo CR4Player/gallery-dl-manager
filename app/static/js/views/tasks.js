@@ -103,7 +103,7 @@ export async function renderTasks(container, _route, ctx) {
           action,
           task_ids: [...selectedIds],
         });
-        toast(`已确认：已对 ${count} 个任务执行${label}`, "ok");
+        toast(`已对 ${count} 个任务执行${label}`, "ok");
         selectedIds.clear();
         selectMode = false;
         syncMultiSelectBtn();
@@ -528,9 +528,9 @@ export async function renderTasks(container, _route, ctx) {
                 try {
                   const res = await api.post(`/api/tasks/${t.id}/run`, { simulate: false });
                   if (res?.already_active) {
-                    toast(`已确认：任务已在运行或排队中 (Run #${res.run_id})`, "ok");
+                    toast(`任务已在运行或排队中 (Run #${res.run_id})`, "ok");
                   } else {
-                    toast(res?.run_id ? `已确认：已启动 Run #${res.run_id}` : "已确认：已加入队列", "ok");
+                    toast(res?.run_id ? `已启动 Run #${res.run_id}` : "已加入队列", "ok");
                   }
                   if (res?.run_id) navigate(`#runs/${res.run_id}`);
                 } catch (err) {
@@ -558,9 +558,9 @@ export async function renderTasks(container, _route, ctx) {
                 try {
                   const res = await api.post(`/api/tasks/${t.id}/run`, { simulate: true });
                   if (res?.already_active) {
-                    toast(`已确认：任务已在运行或排队中 (Run #${res.run_id})`, "ok");
+                    toast(`任务已在运行或排队中 (Run #${res.run_id})`, "ok");
                   } else {
-                    toast(res?.run_id ? `已确认：已启动模拟试跑 #${res.run_id}` : "已确认：已加入模拟队列", "ok");
+                    toast(res?.run_id ? `已启动模拟试跑 #${res.run_id}` : "已加入模拟队列", "ok");
                   }
                   if (res?.run_id) navigate(`#runs/${res.run_id}`);
                 } catch (err) {

@@ -520,8 +520,8 @@ export async function renderSites(container) {
       { class: "page-body" },
       pageHead({
         eyebrow: "Sites & profiles",
-        title: "站点与凭据档案",
-        subtitle: "多账号配置档案管理与任务独立绑定",
+        title: "账号与站点",
+        subtitle: "多账号配置档案管理，支持与定时任务独立绑定",
         actions: [addSiteBtn, addSitePopover],
       }),
       twitterCard,

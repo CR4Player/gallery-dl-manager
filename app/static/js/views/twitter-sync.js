@@ -22,8 +22,8 @@ export async function renderTwitterSyncStats(container) {
             { class: "page-body" },
             pageHead({
               eyebrow: "Twitter likes sync",
-              title: "Twitter 红心同步",
-              subtitle: "各凭据去重统计、同步令牌与油猴脚本",
+              title: "X / Twitter 同步",
+              subtitle: "多账号去重统计、同步令牌与用户脚本",
               actions: [el("a", { class: "fl-btn sm", href: "#settings/twitter-sync" }, icon("settings", 14), "身份校验与导入")],
             }),
             infoBar({ tone: "danger", title: "载入 Twitter 同步统计失败", body: err.message })
@@ -86,7 +86,7 @@ export async function renderTwitterSyncStats(container) {
 
     if (!profiles.length) {
       profilesCard.appendChild(
-        emptyState("尚未创建任何 Twitter 凭据档案，请前往「站点与凭据」添加。", "globe", "暂无 Twitter 凭据")
+        emptyState("尚未创建任何 Twitter 凭据档案，请前往「账号与站点」添加。", "globe", "暂无 Twitter 凭据")
       );
     } else {
       for (const p of profiles) {
@@ -184,10 +184,10 @@ export async function renderTwitterSyncStats(container) {
                   const res = await api.post("/api/twitter-sync/token/rotate", {});
                   if (res?.token) {
                     tokenDisplay.textContent = res.token;
-                    const copied = await copyText(res.token, "已确认：已重置并复制新 Sync Token");
-                    if (!copied) toast("已确认：Sync Token 已重置", "ok");
+                    const copied = await copyText(res.token, "已重置并复制新 Sync Token");
+                    if (!copied) toast("Sync Token 已重置", "ok");
                   } else {
-                    toast("已确认：Sync Token 已重置", "ok");
+                    toast("Sync Token 已重置", "ok");
                   }
                 } catch (err) {
                   toast(`重置 Token 失败：${err.message}`, "danger");
@@ -224,8 +224,8 @@ export async function renderTwitterSyncStats(container) {
         { class: "page-body" },
         pageHead({
           eyebrow: "Twitter likes sync",
-          title: "Twitter 红心同步",
-          subtitle: "各凭据去重统计、同步令牌与油猴脚本",
+          title: "X / Twitter 同步",
+          subtitle: "多账号去重统计、同步令牌与用户脚本",
           actions: [el("a", { class: "fl-btn sm", href: "#settings/twitter-sync" }, icon("settings", 14), "身份校验与导入")],
         }),
         statsCard,
@@ -275,7 +275,7 @@ export async function renderTwitterSyncTab(root, isStale = () => false) {
   );
 
   if (!profiles.length) {
-    identityCard.appendChild(emptyState("尚未创建任何 Twitter 凭据档案，请前往「站点与凭据」添加。", "globe", "暂无 Twitter 凭据"));
+    identityCard.appendChild(emptyState("尚未创建任何 Twitter 凭据档案，请前往「账号与站点」添加。", "globe", "暂无 Twitter 凭据"));
   } else {
     for (const p of profiles) {
       const uidIn = el("input", {

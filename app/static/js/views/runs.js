@@ -108,7 +108,7 @@ export async function renderRuns(container, route, ctx) {
     });
 
     if (!filtered.length) {
-      listCardsEl.appendChild(emptyState("尝试调整状态筛选或搜索关键字", "terminal", "暂无匹配运行记录"));
+      listCardsEl.appendChild(emptyState("没有符合条件的记录", "terminal", "没有符合条件的记录"));
       return;
     }
 
@@ -210,7 +210,7 @@ export async function renderRuns(container, route, ctx) {
               if (!ok) return;
               try {
                 await api.post(`/api/runs/${run.id}/cancel`, {});
-                toast(`已确认：已发送中止信号 Run #${run.id}`, "ok");
+                toast(`已发送中止信号 Run #${run.id}`, "ok");
                 if (!activeEs) {
                   loadRunDetail(run.id);
                 }
@@ -233,7 +233,7 @@ export async function renderRuns(container, route, ctx) {
             onClick: async (e) => {
               const ok = await confirmModal({
                 title: "确认重新运行",
-                message: `确定基于 Run #${run.id} 重新触发一次运行吗？`,
+                message: `重新运行 Run #${run.id}？`,
                 okText: "重新运行",
                 anchor: e.currentTarget,
               });
@@ -241,9 +241,9 @@ export async function renderRuns(container, route, ctx) {
               try {
                 const res = await api.post(`/api/runs/${run.id}/retry`, {});
                 if (res?.already_active) {
-                  toast(`已确认：关联任务已在运行或排队中 (Run #${res.run_id})`, "ok");
+                  toast(`关联任务已在运行或排队中 (Run #${res.run_id})`, "ok");
                 } else {
-                  toast(res?.run_id ? `已确认：已创建重试 Run #${res.run_id}` : "已确认：已加入重试队列", "ok");
+                  toast(res?.run_id ? `已创建重试 Run #${res.run_id}` : "已加入重试队列", "ok");
                 }
                 if (res?.run_id) navigate(`#runs/${res.run_id}`);
               } catch (err) {
@@ -527,8 +527,8 @@ export async function renderRuns(container, route, ctx) {
       { class: "page-body" },
       pageHead({
         eyebrow: "Activity log",
-        title: "运行与日志",
-        subtitle: "运行记录列表与实时日志流",
+        title: "下载记录",
+        subtitle: "全部下载记录，可查看实时日志",
         actions: [
           el(
             "button",

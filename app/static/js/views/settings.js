@@ -6,10 +6,10 @@ import { renderTwitterSyncTab } from "./twitter-sync.js";
 
 const TABS = [
   { id: "general", label: "全局与代理", icon: "settings" },
-  { id: "auth", label: "安全与口令", icon: "lock" },
-  { id: "notifications", label: "告警通知", icon: "bell" },
-  { id: "twitter-sync", label: "Twitter 红心同步", icon: "activity" },
-  { id: "cookies", label: "批量链接列表", icon: "folder" },
+  { id: "auth", label: "访问控制", icon: "lock" },
+  { id: "notifications", label: "通知渠道", icon: "bell" },
+  { id: "twitter-sync", label: "X / Twitter 同步", icon: "activity" },
+  { id: "cookies", label: "输入文件", icon: "folder" },
 ];
 
 const CHANNEL_PROVIDERS = {
@@ -105,8 +105,8 @@ export async function renderSettings(container, route, ctx) {
       { class: "page-body" },
       pageHead({
         eyebrow: "Settings",
-        title: "系统设置",
-        subtitle: "管理全局下载策略、安全口令、告警渠道与同步配置",
+        title: "设置",
+        subtitle: "全局下载策略、访问控制、通知渠道与同步配置",
       }),
       el("div", { class: "settings-layout" }, navEl, bodyEl)
     )
@@ -546,7 +546,7 @@ async function renderNotificationsTab(root, isStale = () => false) {
           if (!ok) return;
           channels = channels.filter((item) => item.id !== ch.id);
           renderChannelsList();
-          toast(`已确认：已移除通知渠道「${ch.name || provider.label}」，保存后生效`, "ok");
+          toast(`已移除通知渠道「${ch.name || provider.label}」，保存后生效`, "ok");
         },
       },
       icon("trash", 14),
@@ -792,7 +792,7 @@ async function renderCookiesTab(root, isStale = () => false) {
     listEl.innerHTML = "";
     if (!items.length) {
       listEl.appendChild(
-        emptyState("容器 /data/inputs/（对应宿主机 ./data/inputs/）下暂无 .txt 链接列表", "folder", "暂无列表文件")
+        emptyState("inputs/ 目录为空，可在此上传 .txt 链接文件", "folder", "暂无列表文件")
       );
       return;
     }
@@ -827,7 +827,7 @@ async function renderCookiesTab(root, isStale = () => false) {
                 if (!ok) return;
                 try {
                   await api.del(`/api/inputs/${encodeURIComponent(name)}`);
-                  toast(`已确认：已删除 ${name}`, "ok");
+                  toast(`已删除 ${name}`, "ok");
                   await renderCookiesTab(root, isStale);
                 } catch (err) {
                   toast(`删除失败：${err.message}`, "danger");
@@ -898,9 +898,9 @@ async function renderCookiesTab(root, isStale = () => false) {
       el(
         "section",
         { class: "fl-card stack sm-gap" },
-        cardHead("NAS 批量链接文件", {
+        cardHead("NAS 输入文件", {
           iconName: "folder",
-          subtitle: "容器路径 /data/inputs/*.txt（对应宿主机 ./data/inputs/，可直接覆盖文件后刷新）",
+          subtitle: "存放 .txt 链接文件的目录（容器 /data/inputs/，对应宿主机 ./data/inputs/）",
           tooltip: "在 NAS ./data/inputs/ 放入或覆盖 .txt 文件后点击右侧刷新即可识别，并在定时任务或即时下载中以 -i 方式引用。",
           actions: [refreshBtn],
         }),

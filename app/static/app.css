@@ -568,7 +568,7 @@
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      gap: 3px;
+      gap: 4px;
       min-inline-size: 48px;
       padding: 4px 8px;
       border-radius: var(--r-md);
@@ -2044,7 +2044,7 @@
   .alerts-popover {
     position-anchor: --gdl-bell;
     inline-size: min(400px, calc(100vw - 20px));
-    max-block-size: min(560px, calc(100dvh - 80px));
+    max-block-size: min(420px, calc(100dvh - 80px));
     overflow: auto;
   }
 
@@ -2542,6 +2542,9 @@
     letter-spacing: -0.025em;
     font-variant-numeric: tabular-nums;
   }
+  .fl-stat-card.ok strong { color: var(--ok); }
+  .fl-stat-card.warn strong { color: var(--warn); }
+  .fl-stat-card.err strong { color: var(--err); }
 
   .fl-stat-label {
     font-size: 0.75rem;
@@ -4532,6 +4535,14 @@
    Utilities
    -------------------------------------------------------------------------- */
 @layer utilities {
+  /* Loading centred: when <main> contains only a loading infobar, fill the viewport */
+  .fl-main:has(> .fl-infobar:only-child) {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-block-size: 60dvh;
+  }
+
   .hidden {
     display: none !important;
   }

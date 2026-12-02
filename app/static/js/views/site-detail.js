@@ -1014,7 +1014,7 @@ export async function renderSiteDetail(container, route, ctx) {
               } else {
                 await api.del(`/api/config/site/${encodeURIComponent(site)}`);
               }
-              toast(`已确认：已删除「${SITE_LABELS[site] || site} · ${label}」`, "ok");
+              toast(`已删除「${SITE_LABELS[site] || site} · ${label}」`, "ok");
               await ctx?.refreshHeader?.();
               navigate("#sites");
             } catch (err) {
@@ -1155,7 +1155,7 @@ export async function renderSiteDetail(container, route, ctx) {
     el(
       "div",
       { class: "page-body" },
-      breadcrumb([{ label: "站点与凭据", href: "#sites" }, { label: `${SITE_LABELS[site] || site}${info.name ? ` · ${info.name}` : ""}` }]),
+      breadcrumb([{ label: "账号与站点", href: "#sites" }, { label: `${SITE_LABELS[site] || site}${info.name ? ` · ${info.name}` : ""}` }]),
       pageHead({
         eyebrow: "Site profile configuration",
         title: [

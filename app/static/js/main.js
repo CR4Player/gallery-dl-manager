@@ -303,7 +303,7 @@ function initHeaderActions() {
     if (!ok) return;
     try {
       await api.post(isPaused ? "/api/scheduler/resume" : "/api/scheduler/pause", {});
-      toast(isPaused ? "已确认：全局自动调度已恢复" : "已确认：全局自动调度已暂停", "ok");
+      toast(isPaused ? "全局自动调度已恢复" : "全局自动调度已暂停", "ok");
       await refreshHealthAndTasksBadge();
     } catch (err) {
       toast(`操作失败：${err.message}`, "danger");

@@ -539,16 +539,16 @@ export async function renderTaskDetail(container, route, ctx) {
     try {
       const res = await api.post(`/api/tasks/${encodeURIComponent(taskId)}/run`, { simulate });
       if (res?.already_active) {
-        toast(`已确认：任务已在运行或排队中 (Run #${res.run_id})`, "ok");
+        toast(`任务已在运行或排队中 (Run #${res.run_id})`, "ok");
       } else {
         toast(
           simulate
             ? res?.run_id
-              ? `已确认：已启动模拟试跑 #${res.run_id}`
-              : "已确认：已加入模拟队列"
+              ? `已启动模拟试跑 #${res.run_id}`
+              : "已加入模拟队列"
             : res?.run_id
-              ? `已确认：已启动运行 #${res.run_id}`
-              : "已确认：已加入运行队列",
+              ? `已启动运行 #${res.run_id}`
+              : "已加入运行队列",
           "ok"
         );
       }
@@ -755,7 +755,7 @@ export async function renderTaskDetail(container, route, ctx) {
             if (!ok) return;
             try {
               await api.del(`/api/tasks/${encodeURIComponent(taskId)}`);
-              toast("已确认：已删除定时任务", "ok");
+              toast("已删除定时任务", "ok");
               await ctx?.refreshHeader?.();
               navigate("#tasks");
             } catch (err) {
