@@ -211,7 +211,12 @@
       } else {
         subtitleEl.textContent = "输入管理员密码以继续";
         labelPw.textContent = "管理员密码";
-        pwHint.innerHTML = "若忘记密码，可在容器内执行 <code>--reset-web-auth</code> 重置";
+        pwHint.replaceChildren(
+          "若忘记密码，可在容器内执行 ",
+          document.createElement("code")
+        );
+        pwHint.querySelector("code").textContent = "--reset-web-auth";
+        pwHint.append(" 重置");
         inputPw.autocomplete = "current-password";
         inputPw.minLength = 1;
         inputPw.placeholder = "请输入管理员密码";

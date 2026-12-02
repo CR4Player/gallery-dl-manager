@@ -78,7 +78,7 @@ export function fmtBytes(bytes) {
   const n = Number(bytes);
   if (!Number.isFinite(n) || n <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB", "TB"];
-  const idx = Math.min(units.length - 1, Math.floor(Math.log(n) / Math.log(1024)));
+  const idx = Math.min(units.length - 1, Math.max(0, Math.floor(Math.log(n) / Math.log(1024))));
   const val = n / Math.pow(1024, idx);
   return `${val >= 10 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
 }
@@ -195,6 +195,7 @@ export function toast(message, variant = "info", duration = 3400) {
     if (timer || remaining <= 0) return;
     startedAt = Date.now();
     timer = setTimeout(() => {
+      timer = null;
       if (node.matches(":hover") || node.contains(document.activeElement)) return;
       dismiss();
     }, remaining);

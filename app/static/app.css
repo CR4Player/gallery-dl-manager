@@ -1337,10 +1337,6 @@
     color: var(--text);
   }
 
-  select::picker-icon {
-    display: none;
-  }
-
   @supports (appearance: base-select) {
     select,
     select::picker(select) {
@@ -3329,6 +3325,7 @@
       display: inline-flex;
     }
   }
+  /* @media fallback: mirrors the @container rule above for browsers without container query support */
   @media (max-width: 900px) {
     .runs-layout {
       grid-template-columns: minmax(0, 1fr);

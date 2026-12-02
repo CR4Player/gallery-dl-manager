@@ -182,9 +182,6 @@ export async function renderTasks(container, _route, ctx) {
       getContextUrls: () => urlsIn.value,
       getInputFile: () => inputSel.value,
     });
-    urlsIn.addEventListener("input", () => optCtrl.refreshPreview());
-    inputSel.addEventListener("change", () => optCtrl.refreshPreview());
-
     const updateCronPreview = debounce(async () => {
       const expr = cronIn.value.trim();
       if (!expr) {
@@ -445,6 +442,7 @@ export async function renderTasks(container, _route, ctx) {
             "aria-label": `启用或暂停 ${t.name}`,
             onChange: async (e) => {
               const next = e.target.checked;
+              e.target.disabled = true;
               try {
                 const res = await api.post(`/api/tasks/${t.id}/toggle`, {});
                 if (res?.task) {
@@ -458,6 +456,8 @@ export async function renderTasks(container, _route, ctx) {
               } catch (err) {
                 e.target.checked = !next;
                 toast(`切换失败：${err.message}`, "danger");
+              } finally {
+                e.target.disabled = false;
               }
             },
           });

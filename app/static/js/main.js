@@ -1,6 +1,6 @@
 import { api } from "./api.js";
 import { events } from "./events.js";
-import { el, toast, confirmModal, positionPopoverFallback, SITE_LABELS } from "./util.js";
+import { el, toast, confirmModal, positionPopoverFallback, SITE_LABELS, debounce } from "./util.js";
 import { icon } from "./icons.js";
 import { emptyState } from "./ui.js";
 import { startRouter, navigate, parseHash } from "./router.js";
@@ -358,6 +358,8 @@ async function mountRoute(route) {
 
   const renderer = VIEWS[route.view] || renderActivity;
   main.innerHTML = "";
+  main.scrollTo?.(0, 0);
+  window.scrollTo?.(0, 0);
   main.appendChild(
     el(
       "div",
@@ -386,6 +388,7 @@ async function mountRoute(route) {
       return;
     }
     activeCleanup = typeof cleanup === "function" ? cleanup : null;
+    main.focus({ preventScroll: true });
   } catch (err) {
     if (seq !== navSeq) return;
     main.innerHTML = "";
@@ -430,14 +433,15 @@ async function bootstrap() {
   }
 
   events.start();
-  events.on("scheduler", () => refreshHealthAndTasksBadge());
-  events.on("run_queued", () => refreshHealthAndTasksBadge());
-  events.on("run_started", () => refreshHealthAndTasksBadge());
+  const debouncedRefreshHeader = debounce(() => refreshHealthAndTasksBadge(), 400);
+  events.on("scheduler", () => debouncedRefreshHeader());
+  events.on("run_queued", () => debouncedRefreshHeader());
+  events.on("run_started", () => debouncedRefreshHeader());
   events.on("run_finished", () => {
-    refreshHealthAndTasksBadge();
+    debouncedRefreshHeader();
     refreshAlerts();
   });
-  events.on("tasks_changed", () => refreshHealthAndTasksBadge());
+  events.on("tasks_changed", () => debouncedRefreshHeader());
   events.on("alerts_changed", () => refreshAlerts());
 
   await Promise.all([refreshHealthAndTasksBadge(), refreshAlerts()]);
