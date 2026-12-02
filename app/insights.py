@@ -19,6 +19,7 @@ from app.config_manager import (
     get_app_settings,
     get_download_dir,
     get_inputs_dir,
+    get_site_icon_configs,
     load_global_config,
     redact_text,
     summarize_sites,
@@ -272,6 +273,7 @@ def compute_sites_health(
         settings["postprocess_default_sites"],
         settings.get("postprocess_site_configs"),
     )
+    icon_cfgs = get_site_icon_configs(db)
     by_site: dict[str, dict[str, Any]] = {}
     for s in summaries:
         site_key = str(s["site"])
@@ -283,6 +285,7 @@ def compute_sites_health(
             **s,
             "configured": True,
             "domains": get_site_domains(site_key),
+            "icon_config": icon_cfgs.get(site_key),
             "has_credentials": has_creds,
             "task_ids": [],
             "task_names": [],

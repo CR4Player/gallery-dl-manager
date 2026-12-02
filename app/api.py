@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import json
 import mimetypes
+import re
 import sqlite3
 import urllib.request
 from contextlib import asynccontextmanager
@@ -27,13 +29,18 @@ from app import twitter_likes
 from app.auth import SESSION_COOKIE_NAME, AuthManager, cookie_secure_flag, is_auth_disabled
 from app.config_manager import (
     DEFAULT_DATE_TEMPLATE,
+    VALID_ICON_PROVIDERS,
+    VALID_ICON_VARIANTS,
     build_postprocessor_spec,
     delete_input_file,
+    delete_site_icon_file,
     describe_postprocess_preview,
     extract_secret_values,
     get_app_settings,
     get_inputs_dir,
     get_postprocess_site_configs,
+    get_site_icon_configs,
+    get_site_icons_dir,
     import_legacy_if_needed,
     list_input_files,
     load_global_config,
@@ -42,6 +49,7 @@ from app.config_manager import (
     save_global_config,
     save_input_file,
     save_postprocess_site_configs,
+    save_site_icon_configs,
     summarize_sites,
     synthesize_runtime_config,
     validate_input_filename,
@@ -1141,6 +1149,7 @@ def create_app(db: Database | None = None) -> Starlette:
             if pp_cfg.get("enabled")
             else describe_postprocess_preview(mode="disabled")
         )
+        icon_cfg = get_site_icon_configs(database).get(site)
         return JSONResponse(
             {
                 "site": site,
@@ -1156,6 +1165,7 @@ def create_app(db: Database | None = None) -> Starlette:
                 "postprocess_enabled": bool(pp_cfg.get("enabled")),
                 "postprocess_config": pp_cfg,
                 "postprocess_preview": pp_preview,
+                "icon_config": icon_cfg,
             }
         )
 
@@ -1234,6 +1244,50 @@ def create_app(db: Database | None = None) -> Starlette:
             }
             save_postprocess_site_configs(database, site_cfgs)
 
+        if "icon_config" in body:
+            icon_cfgs = get_site_icon_configs(database)
+            prev_cfg = icon_cfgs.get(site)
+            prev_file = prev_cfg.get("file", "") if isinstance(prev_cfg, dict) else ""
+            raw_ic = body.get("icon_config")
+            if raw_ic is None:
+                icon_cfgs.pop(site, None)
+                if prev_file:
+                    delete_site_icon_file(prev_file)
+            else:
+                if not isinstance(raw_ic, dict):
+                    return JSONResponse({"error": "icon_config 格式无效"}, status_code=400)
+                ic_prov = str(raw_ic.get("provider", "auto") or "auto").strip().lower()
+                ic_var = str(raw_ic.get("variant", "auto") or "auto").strip().lower()
+                ic_slug = str(raw_ic.get("slug", "") or "").strip().lower()
+                if ic_prov not in VALID_ICON_PROVIDERS:
+                    return JSONResponse({"error": f"不支持的图标提供商: {ic_prov}"}, status_code=400)
+                if ic_var not in VALID_ICON_VARIANTS:
+                    return JSONResponse({"error": f"不支持的图标色调版本: {ic_var}"}, status_code=400)
+                if ic_prov == "auto" and not ic_slug and ic_var in ("auto", "normal"):
+                    icon_cfgs.pop(site, None)
+                    if prev_file:
+                        delete_site_icon_file(prev_file)
+                elif ic_prov == "upload":
+                    file_val = str(raw_ic.get("file") or prev_file or "").strip()
+                    if not file_val:
+                        return JSONResponse({"error": "缺少已上传图标文件，请先上传图标"}, status_code=400)
+                    icon_cfgs[site] = {
+                        "provider": "upload",
+                        "slug": "",
+                        "variant": "normal",
+                        "file": file_val,
+                    }
+                else:
+                    if prev_file:
+                        delete_site_icon_file(prev_file)
+                    icon_cfgs[site] = {
+                        "provider": ic_prov,
+                        "slug": ic_slug,
+                        "variant": ic_var,
+                        "file": "",
+                    }
+            save_site_icon_configs(database, icon_cfgs)
+
         manager.emit_global({"type": "config_changed"})
         return JSONResponse({"ok": True, "cookie_count": len(site_cfg.get("cookies", {}))})
 
@@ -1268,9 +1322,121 @@ def create_app(db: Database | None = None) -> Starlette:
             site_cfgs.pop(site, None)
             save_postprocess_site_configs(database, site_cfgs)
             changed = True
+        icon_cfgs = get_site_icon_configs(database)
+        if site in icon_cfgs:
+            old_ic = icon_cfgs.pop(site, None)
+            if isinstance(old_ic, dict) and old_ic.get("file"):
+                delete_site_icon_file(old_ic["file"])
+            save_site_icon_configs(database, icon_cfgs)
+            changed = True
         if changed:
             manager.emit_global({"type": "config_changed"})
         return JSONResponse({"ok": True})
+
+    _ICON_MIME_MAP = {
+        ".svg": "image/svg+xml",
+        ".png": "image/png",
+        ".webp": "image/webp",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".ico": "image/x-icon",
+    }
+
+    def _validate_icon_bytes(ext: str, raw: bytes) -> str | None:
+        if not raw or len(raw) > 512 * 1024:
+            return "图标文件大小必须在 1 字节至 512 KB 之间"
+        if ext == ".svg":
+            text = raw.decode("utf-8", errors="ignore").lower()
+            if "<svg" not in text:
+                return "SVG 文件缺少 <svg 根节点"
+            return None
+        if ext == ".png" and not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "PNG 文件头校验失败"
+        if ext in (".jpg", ".jpeg") and not raw.startswith(b"\xff\xd8\xff"):
+            return "JPEG 文件头校验失败"
+        if ext == ".webp" and not (raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"):
+            return "WebP 文件头校验失败"
+        if ext == ".ico" and not (raw.startswith(b"\x00\x00\x01\x00") or raw.startswith(b"\x00\x00\x02\x00") or raw.startswith(b"\x89PNG")):
+            return "ICO 文件头校验失败"
+        return None
+
+    async def api_config_site_icon_upload(request: Request) -> Response:
+        if err := _guard_api(request):
+            return err
+        site = request.path_params["site"].strip()
+        if not site:
+            return JSONResponse({"error": "站点名不能为空"}, status_code=400)
+        ct = request.headers.get("content-type", "")
+        if "multipart/form-data" not in ct:
+            return JSONResponse({"error": "请通过 multipart/form-data 上传图标文件"}, status_code=400)
+        form = await request.form()
+        upload = form.get("file")
+        if upload is None:
+            return JSONResponse({"error": "缺少上传文件字段 file"}, status_code=400)
+        orig_name = str(getattr(upload, "filename", "") or "")
+        ext = Path(orig_name).suffix.lower()
+        if ext not in _ICON_MIME_MAP:
+            return JSONResponse({"error": "仅支持 .svg、.png、.webp、.jpg、.jpeg、.ico 格式"}, status_code=400)
+        raw = await upload.read()
+        err_msg = _validate_icon_bytes(ext, raw)
+        if err_msg:
+            return JSONResponse({"error": err_msg}, status_code=400)
+
+        safe_site = re.sub(r"[^a-z0-9_-]", "_", site.lower())[:40] or "site"
+        digest = hashlib.sha256(raw).hexdigest()[:10]
+        fname = f"{safe_site}-{digest}{ext}"
+        icons_dir = get_site_icons_dir()
+        target = icons_dir / fname
+        target.write_bytes(raw)
+
+        icon_cfgs = get_site_icon_configs(database)
+        prev = icon_cfgs.get(site)
+        if isinstance(prev, dict) and prev.get("file") and prev["file"] != fname:
+            delete_site_icon_file(prev["file"])
+        new_cfg = {"provider": "upload", "slug": "", "variant": "normal", "file": fname}
+        icon_cfgs[site] = new_cfg
+        save_site_icon_configs(database, icon_cfgs)
+        manager.emit_global({"type": "config_changed"})
+        return JSONResponse(
+            {
+                "ok": True,
+                "icon_config": icon_cfgs[site],
+                "url": f"/api/site-icons/file/{fname}",
+            }
+        )
+
+    async def api_config_site_icon_delete(request: Request) -> Response:
+        if err := _guard_api(request):
+            return err
+        site = request.path_params["site"].strip()
+        icon_cfgs = get_site_icon_configs(database)
+        prev = icon_cfgs.pop(site, None)
+        if prev is not None:
+            if isinstance(prev, dict) and prev.get("file"):
+                delete_site_icon_file(prev["file"])
+            save_site_icon_configs(database, icon_cfgs)
+            manager.emit_global({"type": "config_changed"})
+        return JSONResponse({"ok": True})
+
+    async def api_site_icon_file(request: Request) -> Response:
+        if not _is_authenticated(request):
+            return JSONResponse({"error": "未登录或会话已过期"}, status_code=401)
+        fname = str(request.path_params.get("filename", "")).strip()
+        if not fname or "/" in fname or "\\" in fname or ".." in fname or not re.fullmatch(r"[A-Za-z0-9._-]+", fname):
+            return JSONResponse({"error": "非法图标文件名"}, status_code=400)
+        icons_dir = get_site_icons_dir().resolve()
+        target = (icons_dir / fname).resolve()
+        if target.parent != icons_dir or not target.is_file():
+            return JSONResponse({"error": "图标文件不存在"}, status_code=404)
+        ext = target.suffix.lower()
+        media_type = _ICON_MIME_MAP.get(ext, "application/octet-stream")
+        headers = {
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "X-Content-Type-Options": "nosniff",
+        }
+        if ext == ".svg":
+            headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+        return Response(content=target.read_bytes(), media_type=media_type, headers=headers)
 
     async def api_config_effective(request: Request) -> Response:
         if err := _guard_api(request):
@@ -1619,6 +1785,9 @@ def create_app(db: Database | None = None) -> Starlette:
         Route("/api/config/site/{site:str}", api_config_site_get, methods=["GET"]),
         Route("/api/config/site/{site:str}", api_config_site_put, methods=["PUT"]),
         Route("/api/config/site/{site:str}", api_config_site_delete, methods=["DELETE"]),
+        Route("/api/config/site/{site:str}/icon/upload", api_config_site_icon_upload, methods=["POST"]),
+        Route("/api/config/site/{site:str}/icon", api_config_site_icon_delete, methods=["DELETE"]),
+        Route("/api/site-icons/file/{filename:str}", api_site_icon_file, methods=["GET"]),
         Route("/api/config/raw", api_config_raw_get, methods=["GET"]),
         Route("/api/config/raw", api_config_raw_put, methods=["PUT"]),
         Route("/api/config/snapshots/{snap_id:int}/restore", api_config_snapshot_restore, methods=["POST"]),

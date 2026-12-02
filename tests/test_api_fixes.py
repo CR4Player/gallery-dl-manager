@@ -12,6 +12,8 @@ except ImportError:
 from app.config_manager import (
     get_app_settings,
     get_postprocess_site_configs,
+    get_site_icon_configs,
+    get_site_icons_dir,
     save_global_config,
     save_input_file,
     save_postprocess_site_configs,
@@ -27,6 +29,7 @@ async def asgi_request(
     path: str,
     *,
     body: dict | None = None,
+    raw_body: bytes | None = None,
     headers: dict[str, str] | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     raw_headers: list[tuple[bytes, bytes]] = []
@@ -34,7 +37,10 @@ async def asgi_request(
     if method in ("POST", "PUT", "DELETE", "PATCH"):
         hdrs.setdefault("X-Requested-With", "fetch")
     payload = b""
-    if body is not None:
+    if raw_body is not None:
+        payload = raw_body
+        hdrs.setdefault("Content-Length", str(len(payload)))
+    elif body is not None:
         payload = json.dumps(body).encode("utf-8")
         hdrs.setdefault("Content-Type", "application/json")
         hdrs.setdefault("Content-Length", str(len(payload)))
@@ -279,6 +285,90 @@ class ApiAndRunnerFixesTests(unittest.TestCase):
             self.assertIn(key, by_site)
             self.assertTrue(by_site[key]["label"])
             self.assertIsInstance(by_site[key]["domains"], list)
+
+    @unittest.skipUnless(create_app is not None, "starlette not installed")
+    def test_site_icon_config_upload_serve_and_cleanup(self) -> None:
+        save_global_config(self.db, {"extractor": {"twitter": {"username": "alice"}}})
+        app = create_app(self.db)
+
+        def _multipart(filename: str, content: bytes, ctype: str = "image/png") -> tuple[dict[str, str], bytes]:
+            boundary = "----TestBoundary7e12"
+            body = (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+                f"Content-Type: {ctype}\r\n\r\n"
+            ).encode("utf-8") + content + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            return {"Content-Type": f"multipart/form-data; boundary={boundary}"}, body
+
+        async def _scenario() -> None:
+            st, _, _ = await asgi_request(
+                app,
+                "PUT",
+                "/api/config/site/twitter",
+                body={"icon_config": {"provider": "selfh.st", "slug": "x", "variant": "light"}},
+            )
+            self.assertEqual(st, 200)
+
+            st_get, _, body_get = await asgi_request(app, "GET", "/api/config/site/twitter")
+            self.assertEqual(st_get, 200)
+            self.assertEqual(
+                json.loads(body_get)["icon_config"],
+                {"provider": "selfh.st", "slug": "x", "variant": "light", "file": ""},
+            )
+
+            st_health, _, body_health = await asgi_request(app, "GET", "/api/sites/health")
+            self.assertEqual(st_health, 200)
+            tw_item = next(s for s in json.loads(body_health)["sites"] if s["site"] == "twitter")
+            self.assertEqual(tw_item["icon_config"]["provider"], "selfh.st")
+            self.assertEqual(tw_item["icon_config"]["variant"], "light")
+
+            # Invalid extension rejected
+            hdrs_bad, raw_bad = _multipart("evil.exe", b"MZ\x90\x00", "application/octet-stream")
+            st_bad, _, _ = await asgi_request(
+                app, "POST", "/api/config/site/twitter/icon/upload", raw_body=raw_bad, headers=hdrs_bad
+            )
+            self.assertEqual(st_bad, 400)
+
+            # Valid PNG upload + serve
+            png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+            hdrs_ok, raw_ok = _multipart("logo.png", png_bytes, "image/png")
+            st_up, _, body_up = await asgi_request(
+                app, "POST", "/api/config/site/twitter/icon/upload", raw_body=raw_ok, headers=hdrs_ok
+            )
+            self.assertEqual(st_up, 200)
+            up_data = json.loads(body_up)
+            fname = up_data["icon_config"]["file"]
+            self.assertEqual(up_data["icon_config"]["provider"], "upload")
+            self.assertTrue((get_site_icons_dir() / fname).is_file())
+
+            st_srv, srv_hdrs, srv_body = await asgi_request(app, "GET", f"/api/site-icons/file/{fname}")
+            self.assertEqual(st_srv, 200)
+            self.assertIn("image/png", srv_hdrs.get("content-type", ""))
+            self.assertEqual(srv_hdrs.get("x-content-type-options"), "nosniff")
+            self.assertEqual(srv_body, png_bytes)
+
+            # Traversal rejected
+            st_trav, _, _ = await asgi_request(app, "GET", "/api/site-icons/file/..secret.png")
+            self.assertEqual(st_trav, 400)
+
+            # Reset icon removes config and deletes file
+            st_rst, _, _ = await asgi_request(app, "DELETE", "/api/config/site/twitter/icon")
+            self.assertEqual(st_rst, 200)
+            self.assertFalse((get_site_icons_dir() / fname).exists())
+            self.assertNotIn("twitter", get_site_icon_configs(self.db))
+
+            # Upload again and delete whole site config -> deletes uploaded file cleanly
+            st_up2, _, body_up2 = await asgi_request(
+                app, "POST", "/api/config/site/twitter/icon/upload", raw_body=raw_ok, headers=hdrs_ok
+            )
+            self.assertEqual(st_up2, 200)
+            fname2 = json.loads(body_up2)["icon_config"]["file"]
+            st_del, _, _ = await asgi_request(app, "DELETE", "/api/config/site/twitter")
+            self.assertEqual(st_del, 200)
+            self.assertFalse((get_site_icons_dir() / fname2).exists())
+            self.assertNotIn("twitter", get_site_icon_configs(self.db))
+
+        asyncio.run(_scenario())
 
 
 if __name__ == "__main__":

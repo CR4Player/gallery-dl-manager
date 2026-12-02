@@ -16,7 +16,7 @@
   *,
   *::before,
   *::after {
-    box-sizing: inherit;
+    box-sizing: border-box;
   }
   body {
     margin: 0;
@@ -1211,6 +1211,7 @@
     background-color: var(--select-bg);
     color: var(--text);
     padding-inline-end: 30px;
+    text-overflow: ellipsis;
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238a8a8a' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m5.5 9.5 6.5 6.5 6.5-6.5'/%3E%3C/svg%3E");
     background-repeat: no-repeat;
     background-position: right 10px center;
@@ -1521,6 +1522,8 @@
     border: 1px solid var(--stroke);
     border-radius: var(--r-md);
     background: var(--card-alt);
+    min-inline-size: 0;
+    max-inline-size: 100%;
     overflow: hidden;
   }
   .fl-expander-head {
@@ -1557,6 +1560,8 @@
   .fl-expander-body {
     padding: 14px;
     border-block-start: 1px solid var(--stroke);
+    min-inline-size: 0;
+    max-inline-size: 100%;
   }
 
   /* ---- Tables ---- */
@@ -1931,7 +1936,7 @@
     margin: 0 0 0 auto;
     block-size: 100dvh;
     max-block-size: 100dvh;
-    inline-size: min(540px, 100vw);
+    inline-size: min(580px, 100vw);
     max-inline-size: 100vw;
     border: 0;
     border-inline-start: 1px solid var(--stroke-card);
@@ -3160,8 +3165,9 @@
     block-size: 38px;
     flex: none;
     border-radius: var(--r-md);
-    background: var(--fill-subtle);
-    color: var(--text-2);
+    border: 1px solid color-mix(in srgb, var(--brand-color, var(--stroke)) 24%, var(--stroke));
+    background: color-mix(in srgb, var(--brand-color, var(--text-2)) 13%, var(--card-alt));
+    color: var(--brand-color, var(--text-2));
     font-family: var(--font-display);
     font-size: 0.9375rem;
     font-weight: 700;
@@ -3171,8 +3177,82 @@
   .site-icon.warn { background: var(--warn-bg); color: var(--warn); }
   .site-icon.error { background: var(--err-bg); color: var(--err); }
   .site-icon svg {
+    inline-size: 20px;
+    block-size: 20px;
+  }
+  .site-icon.sm-head {
+    inline-size: 32px;
+    block-size: 32px;
+    border-radius: var(--r-md);
+  }
+  .site-icon.sm-head svg {
     inline-size: 18px;
     block-size: 18px;
+  }
+  .site-brand-svg {
+    flex: none;
+    display: block;
+  }
+  .site-brand-img {
+    inline-size: 22px;
+    block-size: 22px;
+    object-fit: contain;
+    display: block;
+    flex: none;
+  }
+  .site-icon.sm-head .site-brand-img {
+    inline-size: 18px;
+    block-size: 18px;
+  }
+  .site-icon.has-custom-img {
+    background: var(--card-alt);
+    border-color: var(--stroke);
+  }
+  .site-icon-editor {
+    gap: 12px;
+  }
+  .site-icon-preview-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 10px 12px;
+    border-radius: var(--r-md);
+    border: 1px solid var(--stroke);
+    background: var(--card-alt);
+  }
+  .site-icon-preview-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+  }
+  .site-icon-preview-box {
+    inline-size: 42px;
+    block-size: 42px;
+  }
+  .site-icon-preview-box .site-brand-img {
+    inline-size: 24px;
+    block-size: 24px;
+  }
+  .site-icon-reset-btn {
+    inline-size: 24px;
+    block-size: 24px;
+    border-radius: 50%;
+    background: var(--fill-subtle);
+    color: var(--text-2);
+  }
+  .site-icon-reset-btn:hover:not(:disabled) {
+    color: var(--text);
+    background: var(--fill-hover);
+  }
+  .site-icon-controls {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 10px;
+  }
+  .site-icon-controls > * {
+    min-inline-size: 0;
   }
   .site-card-title {
     display: flex;
@@ -3426,6 +3506,8 @@
     border: 1px solid var(--stroke);
     border-radius: var(--r-md);
     background: var(--card-alt);
+    min-inline-size: 0;
+    max-inline-size: 100%;
   }
   .subsection-head {
     display: flex;
@@ -3455,6 +3537,8 @@
     border: 1px solid var(--stroke);
     border-radius: var(--r-md);
     background: var(--card);
+    min-inline-size: 0;
+    max-inline-size: 100%;
   }
   .eff-grid {
     display: grid;
@@ -3912,6 +3996,7 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
+    min-inline-size: 0;
   }
   .sm-gap { gap: 8px; }
   .xs-gap { gap: 4px; }

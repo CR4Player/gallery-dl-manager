@@ -43,6 +43,7 @@ function initThemeControls() {
     for (const btn of buttons) {
       btn.setAttribute("aria-pressed", String(btn.dataset.theme === val));
     }
+    window.dispatchEvent(new CustomEvent("gdl-theme-change", { detail: { mode: val } }));
   };
 
   const urlTheme = new URLSearchParams(location.search).get("theme");

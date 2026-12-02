@@ -3,6 +3,12 @@ import { el, toast, confirmModal, healthBadge, copyText, SITE_LABELS, SITE_DOMAI
 import { navigate } from "../router.js";
 import { pageHead, cardHead, breadcrumb, field, metaList, infoBar } from "../ui.js";
 import { icon } from "../icons.js";
+import {
+  ICON_PROVIDERS,
+  ICON_VARIANTS,
+  defaultSlugForProvider,
+  siteIconTile,
+} from "../site-icons.js";
 
 export async function renderSiteDetail(container, route, ctx) {
   let destroyed = false;
@@ -440,6 +446,218 @@ export async function renderSiteDetail(container, route, ctx) {
     );
   }
 
+  const siteDomainsList = healthItem.domains || SITE_DOMAINS[site] || [];
+  let iconState = info.icon_config
+    ? {
+        provider: info.icon_config.provider || "auto",
+        slug: info.icon_config.slug || "",
+        variant: info.icon_config.variant || "auto",
+        file: info.icon_config.file || "",
+      }
+    : { provider: "auto", slug: "", variant: "auto", file: "" };
+
+  const headIconSlot = el("span", { style: { display: "inline-flex" } });
+  const iconPreviewSlot = el("span", { style: { display: "inline-flex" } });
+  const iconStatusEl = el("span", { class: "muted xs" }, "正在解析图标…");
+  const iconResetBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "fl-icon-btn site-icon-reset-btn",
+      title: "恢复默认自动图标",
+      "aria-label": "恢复默认自动图标",
+    },
+    icon("x", 13)
+  );
+
+  const iconProviderSel = el(
+    "select",
+    { "aria-label": "图标提供商" },
+    ...ICON_PROVIDERS.map((p) =>
+      el("option", { value: p.id, selected: (iconState.provider === "upload" ? "auto" : iconState.provider) === p.id }, p.label)
+    )
+  );
+  const iconVariantSel = el(
+    "select",
+    { "aria-label": "图标色调版本" },
+    ...ICON_VARIANTS.map((v) =>
+      el("option", { value: v.id, selected: (iconState.variant || "auto") === v.id }, v.label)
+    )
+  );
+  const iconSlugIn = el("input", {
+    type: "text",
+    value: iconState.slug || "",
+    placeholder: defaultSlugForProvider(site, iconProviderSel.value, siteDomainsList) || "图标标识 / 域名",
+    "aria-label": "图标标识或域名",
+  });
+  const iconSlugWrap = el(
+    "div",
+    { class: "field site-icon-slug-field" },
+    el("label", null, "图标标识 (Slug / 域名)"),
+    iconSlugIn
+  );
+  const iconFileInput = el("input", {
+    type: "file",
+    accept: ".svg,.png,.webp,.jpg,.jpeg,.ico",
+    class: "visually-hidden",
+  });
+  const iconUploadBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "fl-btn sm",
+      onClick: () => iconFileInput.click(),
+    },
+    icon("upload", 14),
+    el("span", null, "上传图标")
+  );
+
+  function refreshIconUI() {
+    const isUpload = iconState.provider === "upload" && Boolean(iconState.file);
+    const hasCustom =
+      isUpload ||
+      (iconState.provider && iconState.provider !== "auto") ||
+      (iconState.variant && iconState.variant !== "auto") ||
+      Boolean(iconState.slug);
+    iconResetBtn.classList.toggle("hidden", !hasCustom);
+    iconVariantSel.disabled = false;
+    iconSlugWrap.classList.toggle("hidden", isUpload || iconProviderSel.value === "auto");
+
+    const provMeta = ICON_PROVIDERS.find((p) => p.id === iconProviderSel.value);
+    iconSlugIn.placeholder =
+      defaultSlugForProvider(site, iconProviderSel.value, siteDomainsList) || provMeta?.placeholder || "图标标识";
+
+    const previewTile = siteIconTile(site, {
+      size: 22,
+      className: "site-icon site-icon-preview-box",
+      iconConfig: iconState,
+      domains: siteDomainsList,
+      onStatus: (st) => {
+        if (destroyed) return;
+        iconStatusEl.textContent = st?.message || "";
+        iconStatusEl.className = st?.ok === false ? "xs text-warn" : "muted xs";
+      },
+    });
+    const headTile = siteIconTile(site, {
+      size: 18,
+      className: "site-icon sm-head",
+      iconConfig: iconState,
+      domains: siteDomainsList,
+    });
+    iconPreviewSlot.replaceChildren(previewTile);
+    headIconSlot.replaceChildren(headTile);
+  }
+
+  iconProviderSel.addEventListener("change", () => {
+    const nextProv = iconProviderSel.value;
+    const prevAutoDefault = defaultSlugForProvider(site, iconState.provider, siteDomainsList);
+    iconState.provider = nextProv;
+    iconState.file = "";
+    if (nextProv === "auto") {
+      if (!iconSlugIn.value.trim() || iconSlugIn.value.trim() === prevAutoDefault) {
+        iconSlugIn.value = "";
+        iconState.slug = "";
+      }
+    } else if (!iconSlugIn.value.trim() || iconSlugIn.value.trim() === prevAutoDefault) {
+      const suggested = defaultSlugForProvider(site, nextProv, siteDomainsList);
+      iconSlugIn.value = suggested;
+      iconState.slug = suggested;
+    } else {
+      iconState.slug = iconSlugIn.value.trim().toLowerCase();
+    }
+    refreshIconUI();
+  });
+
+  iconVariantSel.addEventListener("change", () => {
+    if (iconState.provider === "upload") {
+      iconState.provider = iconProviderSel.value || "auto";
+      iconState.file = "";
+    }
+    iconState.variant = iconVariantSel.value;
+    refreshIconUI();
+  });
+
+  const debouncedSlugRefresh = debounce(() => {
+    if (iconState.provider === "upload") {
+      iconState.provider = iconProviderSel.value || "auto";
+      iconState.file = "";
+    }
+    iconState.slug = iconSlugIn.value.trim().toLowerCase();
+    refreshIconUI();
+  }, 240);
+  iconSlugIn.addEventListener("input", debouncedSlugRefresh);
+
+  iconFileInput.addEventListener("change", async () => {
+    const file = iconFileInput.files?.[0];
+    iconFileInput.value = "";
+    if (!file) return;
+    iconUploadBtn.disabled = true;
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await api.post(`/api/config/site/${encodeURIComponent(site)}/icon/upload`, fd);
+      iconState = { ...(res?.icon_config || { provider: "upload", slug: "", variant: "normal", file: "" }) };
+      iconProviderSel.value = "auto";
+      iconVariantSel.value = "auto";
+      iconSlugIn.value = "";
+      refreshIconUI();
+      await ctx?.refreshHeader?.();
+      toast("已上传并应用自定义站点图标");
+    } catch (err) {
+      toast(`图标上传失败：${err.message}`, "danger");
+    } finally {
+      iconUploadBtn.disabled = false;
+    }
+  });
+
+  iconResetBtn.addEventListener("click", async () => {
+    iconResetBtn.disabled = true;
+    try {
+      await api.del(`/api/config/site/${encodeURIComponent(site)}/icon`);
+      iconState = { provider: "auto", slug: "", variant: "auto", file: "" };
+      iconProviderSel.value = "auto";
+      iconVariantSel.value = "auto";
+      iconSlugIn.value = "";
+      refreshIconUI();
+      await ctx?.refreshHeader?.();
+      toast("已恢复默认自动图标");
+    } catch (err) {
+      toast(`重置图标失败：${err.message}`, "danger");
+    } finally {
+      iconResetBtn.disabled = false;
+    }
+  });
+
+  const iconSection = el(
+    "section",
+    { class: "fl-card stack site-icon-editor" },
+    cardHead("站点图标", {
+      iconName: "image",
+      subtitle: "支持 simple-icons、selfh.st、dashboardicons.com、2fa.directory 与自定义上传",
+    }),
+    el(
+      "div",
+      { class: "site-icon-preview-row" },
+      el("div", { class: "site-icon-preview-chip" }, iconPreviewSlot, iconResetBtn),
+      el(
+        "div",
+        { class: "stack xs-gap", style: { minWidth: 0, flex: 1 } },
+        el("strong", { class: "sm" }, SITE_LABELS[site] || site),
+        iconStatusEl
+      ),
+      iconUploadBtn,
+      iconFileInput
+    ),
+    el(
+      "div",
+      { class: "site-icon-controls" },
+      field("图标提供商", iconProviderSel),
+      field("色调版本", iconVariantSel),
+      iconSlugWrap
+    )
+  );
+  refreshIconUI();
+
   const saveBtn = el("button", { type: "submit", class: "fl-btn accent" }, icon("save", 15), "保存站点配置");
   const cookieKeys = Array.isArray(info.cookie_keys) ? info.cookie_keys : [];
 
@@ -451,6 +669,14 @@ export async function renderSiteDetail(container, route, ctx) {
         e.preventDefault();
         saveBtn.disabled = true;
         try {
+          const iconPayload =
+            iconState.provider === "upload" && iconState.file
+              ? { provider: "upload", slug: "", variant: "normal", file: iconState.file }
+              : {
+                  provider: iconProviderSel.value,
+                  slug: iconSlugIn.value.trim().toLowerCase(),
+                  variant: iconVariantSel.value,
+                };
           const res = await api.put(`/api/config/site/${encodeURIComponent(site)}`, {
             username: usernameIn.value,
             password: passwordIn.value,
@@ -469,6 +695,7 @@ export async function renderSiteDetail(container, route, ctx) {
             postprocess_date_field: ppDateIn.value,
             postprocess_extra_args: ppExtraIn.value,
             postprocess_command: ppCustomIn.value,
+            icon_config: iconPayload,
           });
           toast(`已保存「${SITE_LABELS[site] || site}」配置（当前 Cookie ${res?.cookie_count ?? 0} 项）`);
           await ctx?.refreshHeader?.();
@@ -482,6 +709,7 @@ export async function renderSiteDetail(container, route, ctx) {
         }
       },
     },
+    iconSection,
     el(
       "section",
       { class: "fl-card stack" },
@@ -664,7 +892,7 @@ export async function renderSiteDetail(container, route, ctx) {
       breadcrumb([{ label: "站点与凭据", href: "#sites" }, { label: SITE_LABELS[site] || site }]),
       pageHead({
         eyebrow: "Site configuration",
-        title: [SITE_LABELS[site] || site, healthBadge(healthItem.health || "unknown")],
+        title: [headIconSlot, SITE_LABELS[site] || site, healthBadge(healthItem.health || "unknown")],
         subtitle: `${site}${domains ? ` · ${domains}` : ""}`,
         actions: [el("a", { class: "fl-btn sm", href: "#sites" }, icon("arrow-left", 14), "返回列表")],
       }),

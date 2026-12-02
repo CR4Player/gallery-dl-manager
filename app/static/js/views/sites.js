@@ -3,6 +3,7 @@ import { el, healthBadge, toast, positionPopoverFallback, SITE_LABELS, SITE_DOMA
 import { navigate } from "../router.js";
 import { pageHead, infoBar, emptyState } from "../ui.js";
 import { icon } from "../icons.js";
+import { siteBrandIcon, siteIconTile } from "../site-icons.js";
 
 function buildFallbackExtractors() {
   const keys = new Set([...Object.keys(SITE_LABELS), ...Object.keys(SITE_DOMAINS)]);
@@ -116,13 +117,13 @@ export async function renderSites(container) {
     for (const key of entries) {
       const info = configuredMap[key] || {};
       const health = info.health || "unknown";
-      const domains = (info.domains || SITE_DOMAINS[key] || []).slice(0, 3).join(", ");
+      const domainList = info.domains || SITE_DOMAINS[key] || [];
+      const domains = domainList.slice(0, 3).join(", ");
       const cookieCount = Number(info.cookie_count || 0);
       const authCount = Array.isArray(info.auth_fields) ? info.auth_fields.length : 0;
       const hasCreds = Boolean(info.has_credentials || cookieCount > 0 || authCount > 0);
       const taskCount = Array.isArray(info.task_ids) ? info.task_ids.length : 0;
       const label = SITE_LABELS[key] || catalogMap.get(key)?.label || key;
-      const initial = (label || key).trim().charAt(0).toUpperCase() || "?";
 
       gridEl.appendChild(
         el(
@@ -131,11 +132,11 @@ export async function renderSites(container) {
           el(
             "div",
             { class: "site-card-top" },
-            el(
-              "span",
-              { class: `site-icon ${health === "error" ? "error" : health === "warn" ? "warn" : health === "ok" ? "ok" : ""}`.trim() },
-              initial
-            ),
+            siteIconTile(key, {
+              size: 20,
+              iconConfig: info.icon_config || null,
+              domains: domainList,
+            }),
             el(
               "div",
               { class: "stack xs-gap", style: { minWidth: 0, flex: 1 } },
@@ -336,6 +337,7 @@ export async function renderSites(container) {
           el(
             "div",
             { class: "site-picker-opt-title" },
+            siteBrandIcon(item.site, 16),
             el("span", null, item.label),
             el("code", null, item.site)
           ),

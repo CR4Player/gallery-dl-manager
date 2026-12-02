@@ -73,6 +73,13 @@ def get_inputs_dir() -> Path:
     return p
 
 
+def get_site_icons_dir() -> Path:
+    """Return persistent directory for user-uploaded custom site icons."""
+    p = get_data_dir() / "site-icons"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
 def validate_input_filename(name: str) -> str:
     """Validate single-segment .txt filename inside /data/inputs."""
     cleaned = name.strip()
@@ -354,6 +361,77 @@ def save_postprocess_site_configs(db: Database, configs: dict[str, dict[str, Any
     db.set_setting("postprocess_site_configs", json.dumps(cleaned, ensure_ascii=False))
     enabled_sites = sorted([k for k, v in cleaned.items() if v.get("enabled")])
     db.set_setting("postprocess_default_sites", json.dumps(enabled_sites))
+
+
+VALID_ICON_PROVIDERS = ("auto", "simple-icons", "selfh.st", "dashboardicons", "2fa.directory", "upload")
+VALID_ICON_VARIANTS = ("auto", "normal", "light", "dark")
+
+
+def _normalize_site_icon_cfg(raw: Any) -> dict[str, str]:
+    d = raw if isinstance(raw, dict) else {}
+    provider = str(d.get("provider", "auto") or "auto").strip().lower()
+    if provider not in VALID_ICON_PROVIDERS:
+        provider = "auto"
+    variant = str(d.get("variant", "auto") or "auto").strip().lower()
+    if variant not in VALID_ICON_VARIANTS:
+        variant = "auto"
+    raw_slug = str(d.get("slug", "") or "").strip().lower()[:100]
+    slug = re.sub(r"[^a-z0-9._-]", "", raw_slug)
+    raw_file = str(d.get("file", "") or "").strip()
+    if raw_file and ("/" in raw_file or "\\" in raw_file or ".." in raw_file or not re.fullmatch(r"[A-Za-z0-9._-]+", raw_file)):
+        raw_file = ""
+    if provider != "upload":
+        raw_file = ""
+    return {
+        "provider": provider,
+        "slug": slug,
+        "variant": variant,
+        "file": raw_file,
+    }
+
+
+def get_site_icon_configs(db: Database) -> dict[str, dict[str, str]]:
+    """Return normalized per-site icon override configurations keyed by extractor site."""
+    raw = db.get_setting("site_icon_configs")
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    for k, v in parsed.items():
+        key = str(k).strip()
+        if key:
+            out[key] = _normalize_site_icon_cfg(v)
+    return out
+
+
+def save_site_icon_configs(db: Database, configs: dict[str, dict[str, Any]]) -> None:
+    """Persist normalized per-site icon override configurations to SQLite settings."""
+    cleaned: dict[str, dict[str, str]] = {}
+    for k, v in configs.items():
+        key = str(k).strip()
+        if not key or v is None:
+            continue
+        cleaned[key] = _normalize_site_icon_cfg(v)
+    db.set_setting("site_icon_configs", json.dumps(cleaned, ensure_ascii=False))
+
+
+def delete_site_icon_file(filename: str) -> None:
+    """Safely remove a custom uploaded site icon file if present."""
+    name = str(filename or "").strip()
+    if not name or "/" in name or "\\" in name or ".." in name or not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+        return
+    try:
+        target = (get_site_icons_dir() / name).resolve()
+        root = get_site_icons_dir().resolve()
+        if target.parent == root and target.is_file():
+            target.unlink()
+    except OSError:
+        pass
 
 
 def get_app_settings(db: Database) -> dict[str, Any]:
