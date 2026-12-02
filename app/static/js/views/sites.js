@@ -4,85 +4,124 @@ import { navigate } from "../router.js";
 import { pageHead, infoBar, emptyState } from "../ui.js";
 import { icon } from "../icons.js";
 
+function buildFallbackExtractors() {
+  const keys = new Set([...Object.keys(SITE_LABELS), ...Object.keys(SITE_DOMAINS)]);
+  return [...keys].sort().map((site) => ({
+    site,
+    label: SITE_LABELS[site] || site,
+    domains: SITE_DOMAINS[site] || [],
+  }));
+}
+
+function extractQueryHost(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (!s) return "";
+  if (s.includes("://") || s.includes("/")) {
+    try {
+      const normalized = /^https?:\/\//i.test(s) ? s : `https://${s}`;
+      return new URL(normalized).hostname.toLowerCase().replace(/^www\./, "");
+    } catch {
+      return "";
+    }
+  }
+  return s.replace(/^www\./, "");
+}
+
 export async function renderSites(container) {
-  const [healthRes, overviewRes, syncRes] = await Promise.all([
+  const [healthRes, overviewRes, syncRes, extractorsRes] = await Promise.all([
     api.get("/api/sites/health").catch(() => null),
     api.get("/api/config/overview").catch(() => null),
     api.get("/api/twitter-sync/status").catch(() => null),
+    api.get("/api/extractors").catch(() => null),
   ]);
 
-  // Backend /api/sites/health returns { sites: [ { site, configured, domains, cookie_count, ... } ] }
-  // and /api/config/overview returns { sites: [ { site, cookie_count, ... } ] } (arrays, never dicts!)
-  const healthMap = {};
   const rawHealthList = Array.isArray(healthRes?.sites)
     ? healthRes.sites
     : Array.isArray(overviewRes?.sites)
       ? overviewRes.sites
       : [];
 
+  // Only show sites explicitly configured in global config
+  const configuredMap = {};
   for (const item of rawHealthList) {
-    if (item && typeof item === "object" && typeof item.site === "string" && item.site) {
-      healthMap[item.site] = item;
+    if (item && typeof item === "object" && typeof item.site === "string" && item.site && item.configured) {
+      configuredMap[item.site] = item;
     }
   }
+  const configuredSet = new Set(Object.keys(configuredMap));
 
-  const allKeys = new Set([...Object.keys(healthMap), ...Object.keys(SITE_LABELS)]);
+  const catalogMap = new Map();
+  for (const item of buildFallbackExtractors()) {
+    catalogMap.set(item.site, item);
+  }
+  if (Array.isArray(extractorsRes?.extractors)) {
+    for (const item of extractorsRes.extractors) {
+      const site = String(item?.site || "").trim().toLowerCase();
+      if (!site) continue;
+      catalogMap.set(site, {
+        site,
+        label: item.label || SITE_LABELS[site] || site,
+        domains: Array.isArray(item.domains) ? item.domains : SITE_DOMAINS[site] || [],
+      });
+    }
+  }
+  const extractorCatalog = [...catalogMap.values()].sort((a, b) => a.site.localeCompare(b.site));
+  const validPresetKeys = new Set(extractorCatalog.map((e) => e.site));
 
   let searchQuery = "";
-  let onlyConfigured = false;
   const gridEl = el("div", { class: "sites-grid" });
   const countEl = el("span", { class: "muted xs", style: { marginInlineStart: "auto", whiteSpace: "nowrap" } });
 
   function renderGrid() {
     gridEl.innerHTML = "";
     const rank = { error: 0, warn: 1, ok: 2, unknown: 3 };
-    const entries = [...allKeys]
+    const entries = [...configuredSet]
       .filter((key) => {
-        const h = healthMap[key];
-        const isConfigured = Boolean(h?.configured);
-        if (onlyConfigured && !isConfigured) return false;
-        if (searchQuery) {
-          const domains = (h?.domains || SITE_DOMAINS[key] || []).join(" ");
-          const label = SITE_LABELS[key] || "";
-          if (!`${key} ${label} ${domains}`.toLowerCase().includes(searchQuery)) return false;
-        }
-        return true;
+        if (!searchQuery) return true;
+        const h = configuredMap[key];
+        const domains = (h?.domains || SITE_DOMAINS[key] || []).join(" ");
+        const label = SITE_LABELS[key] || "";
+        return `${key} ${label} ${domains}`.toLowerCase().includes(searchQuery);
       })
       .sort((a, b) => {
-        const ha = healthMap[a] || {};
-        const hb = healthMap[b] || {};
+        const ha = configuredMap[a] || {};
+        const hb = configuredMap[b] || {};
         const ra = rank[ha.health || "unknown"] ?? 9;
         const rb = rank[hb.health || "unknown"] ?? 9;
         if (ra !== rb) return ra - rb;
-        const ca = ha.configured ? 1 : 0;
-        const cb = hb.configured ? 1 : 0;
-        if (ca !== cb) return cb - ca;
         return a.localeCompare(b);
       });
 
-    const configuredCount = entries.filter((k) => healthMap[k]?.configured).length;
-    countEl.textContent = `${entries.length} 个站点 · ${configuredCount} 个已配置`;
+    countEl.textContent = searchQuery
+      ? `${entries.length} / ${configuredSet.size} 个已配置站点`
+      : `${configuredSet.size} 个已配置站点`;
 
     if (!entries.length) {
       gridEl.appendChild(
         el(
           "div",
           { class: "fl-card", style: { gridColumn: "1 / -1" } },
-          emptyState("调整关键字或关闭「仅显示已配置」后重试", "globe", "没有匹配的站点")
+          emptyState(
+            configuredSet.size
+              ? "调整搜索关键字后重试"
+              : "尚未配置任何站点凭据或后处理规则，点击右上角「添加站点配置」开始。",
+            "globe",
+            configuredSet.size ? "没有匹配的已配置站点" : "暂无已配置站点"
+          )
         )
       );
       return;
     }
 
     for (const key of entries) {
-      const info = healthMap[key] || {};
+      const info = configuredMap[key] || {};
       const health = info.health || "unknown";
       const domains = (info.domains || SITE_DOMAINS[key] || []).slice(0, 3).join(", ");
       const cookieCount = Number(info.cookie_count || 0);
       const authCount = Array.isArray(info.auth_fields) ? info.auth_fields.length : 0;
       const hasCreds = Boolean(info.has_credentials || cookieCount > 0 || authCount > 0);
       const taskCount = Array.isArray(info.task_ids) ? info.task_ids.length : 0;
-      const label = SITE_LABELS[key] || key;
+      const label = SITE_LABELS[key] || catalogMap.get(key)?.label || key;
       const initial = (label || key).trim().charAt(0).toUpperCase() || "?";
 
       gridEl.appendChild(
@@ -92,7 +131,11 @@ export async function renderSites(container) {
           el(
             "div",
             { class: "site-card-top" },
-            el("span", { class: `site-icon ${health === "error" ? "error" : health === "warn" ? "warn" : health === "ok" ? "ok" : ""}`.trim() }, initial),
+            el(
+              "span",
+              { class: `site-icon ${health === "error" ? "error" : health === "warn" ? "warn" : health === "ok" ? "ok" : ""}`.trim() },
+              initial
+            ),
             el(
               "div",
               { class: "stack xs-gap", style: { minWidth: 0, flex: 1 } },
@@ -104,7 +147,7 @@ export async function renderSites(container) {
               ),
               el("div", { class: "site-domain", title: domains || `extractor.${key}` }, domains || `extractor.${key}`)
             ),
-            healthBadge(health, info.configured ? (health === "unknown" ? "已配置" : undefined) : "未配置")
+            healthBadge(health, health === "unknown" ? "已配置" : undefined)
           ),
           el(
             "div",
@@ -128,13 +171,14 @@ export async function renderSites(container) {
                   { class: "truncate" },
                   info.last_run_at ? `最近运行：${fmtTimeShort(info.last_run_at)}` : "尚未产生运行记录"
                 ),
-            el("span", { class: "site-open" }, info.configured ? "编辑配置" : "初始化配置", icon("chevron-right", 13))
+            el("span", { class: "site-open" }, "编辑配置", icon("chevron-right", 13))
           )
         )
       );
     }
   }
 
+  // --- Preset Extractor Picker Popover ---
   const addSiteBtn = el(
     "button",
     {
@@ -144,15 +188,178 @@ export async function renderSites(container) {
       style: { anchorName: "--gdl-add-site" },
     },
     icon("plus", 14),
-    el("span", null, "添加自定义站点")
+    el("span", null, "添加站点配置")
   );
 
-  const addSiteInput = el("input", {
-    type: "text",
-    placeholder: "如 mastodon、kemono…",
-    "aria-label": "自定义站点 extractor 名称",
+  let selectedSite = "";
+  let currentMatches = [];
+  let activeIndex = -1;
+
+  const pickerInput = el("input", {
+    type: "search",
+    role: "combobox",
+    "aria-expanded": "true",
+    "aria-controls": "site-picker-listbox",
+    "aria-autocomplete": "list",
+    placeholder: "搜索站点名或网址，如 twitter、x.com、pixiv…",
+    "aria-label": "搜索 gallery-dl 预设站点",
     autocomplete: "off",
   });
+  const pickerList = el("div", {
+    id: "site-picker-listbox",
+    role: "listbox",
+    class: "site-picker-list",
+    "aria-label": "可选 gallery-dl 预设站点",
+  });
+  const pickerCountEl = el("span", { class: "muted xs" });
+  const openSiteBtn = el(
+    "button",
+    { type: "submit", class: "fl-btn accent sm", disabled: true },
+    el("span", null, "打开配置")
+  );
+
+  function filterExtractors(rawQuery) {
+    const q = String(rawQuery || "").trim().toLowerCase();
+    const qHost = extractQueryHost(q);
+    if (!q) {
+      return [...extractorCatalog].sort((a, b) => {
+        const ba = SITE_LABELS[a.site] ? 0 : 1;
+        const bb = SITE_LABELS[b.site] ? 0 : 1;
+        if (ba !== bb) return ba - bb;
+        return a.site.localeCompare(b.site);
+      });
+    }
+    const scored = [];
+    for (const item of extractorCatalog) {
+      const siteLc = item.site.toLowerCase();
+      const labelLc = item.label.toLowerCase();
+      const domains = item.domains || [];
+      const exactSite = siteLc === q;
+      const exactLabel = labelLc === q;
+      const exactDomain = qHost && domains.some((d) => d === qHost || qHost.endsWith(`.${d}`));
+      const prefixSite = siteLc.startsWith(q) || labelLc.startsWith(q);
+      const containsAny =
+        siteLc.includes(q) ||
+        labelLc.includes(q) ||
+        domains.some((d) => d.includes(q) || (qHost && d.includes(qHost)));
+
+      if (exactSite || exactLabel || exactDomain || prefixSite || containsAny) {
+        const score = exactSite || exactLabel ? 0 : exactDomain ? 1 : prefixSite ? 2 : 3;
+        scored.push({ item, score });
+      }
+    }
+    scored.sort((a, b) => a.score - b.score || a.item.site.localeCompare(b.item.site));
+    return scored.map((s) => s.item);
+  }
+
+  function syncSelectionUI() {
+    const isValid = Boolean(selectedSite && validPresetKeys.has(selectedSite));
+    openSiteBtn.disabled = !isValid;
+    const opts = pickerList.querySelectorAll(".site-picker-opt");
+    opts.forEach((btn, idx) => {
+      const isSel = btn.dataset.site === selectedSite;
+      btn.setAttribute("aria-selected", isSel ? "true" : "false");
+      if (isSel) {
+        activeIndex = idx;
+        btn.scrollIntoView({ block: "nearest" });
+      }
+    });
+  }
+
+  function renderPickerList({ autoPick = true } = {}) {
+    currentMatches = filterExtractors(pickerInput.value);
+    const visible = currentMatches.slice(0, 40);
+    const q = pickerInput.value.trim().toLowerCase();
+    const qHost = extractQueryHost(q);
+
+    if (autoPick) {
+      const exact = q
+        ? visible.find(
+            (m) =>
+              m.site === q ||
+              m.label.toLowerCase() === q ||
+              (qHost && m.domains.some((d) => d === qHost || qHost.endsWith(`.${d}`)))
+          )
+        : null;
+      if (exact) {
+        selectedSite = exact.site;
+      } else if (visible.length === 1) {
+        selectedSite = visible[0].site;
+      } else if (!visible.some((m) => m.site === selectedSite)) {
+        selectedSite = "";
+      }
+    }
+
+    pickerList.replaceChildren();
+    if (!visible.length) {
+      selectedSite = "";
+      activeIndex = -1;
+      pickerCountEl.textContent = `共 ${extractorCatalog.length} 个预设`;
+      pickerList.appendChild(
+        el("div", { class: "site-picker-empty" }, "未找到匹配的 gallery-dl 预设 Extractor，请尝试站点英文名或域名")
+      );
+      openSiteBtn.disabled = true;
+      return;
+    }
+
+    pickerCountEl.textContent =
+      currentMatches.length > visible.length
+        ? `显示前 ${visible.length} / ${currentMatches.length} 项`
+        : `${currentMatches.length} 个可选站点`;
+
+    visible.forEach((item, idx) => {
+      const isConfigured = configuredSet.has(item.site);
+      const isSelected = item.site === selectedSite;
+      if (isSelected) activeIndex = idx;
+      const opt = el(
+        "button",
+        {
+          type: "button",
+          role: "option",
+          class: "site-picker-opt",
+          "data-site": item.site,
+          "aria-selected": isSelected ? "true" : "false",
+          onClick: () => {
+            selectedSite = item.site;
+            activeIndex = idx;
+            syncSelectionUI();
+            pickerInput.focus();
+          },
+          onDblclick: () => {
+            selectedSite = item.site;
+            navigateToSelected();
+          },
+        },
+        el(
+          "div",
+          { class: "site-picker-opt-main" },
+          el(
+            "div",
+            { class: "site-picker-opt-title" },
+            el("span", null, item.label),
+            el("code", null, item.site)
+          ),
+          item.domains.length
+            ? el("div", { class: "site-picker-opt-domains" }, item.domains.slice(0, 4).join(", "))
+            : null
+        ),
+        isConfigured ? el("span", { class: "fl-badge ok" }, "已配置") : null
+      );
+      pickerList.appendChild(opt);
+    });
+
+    openSiteBtn.disabled = !(selectedSite && validPresetKeys.has(selectedSite));
+  }
+
+  function navigateToSelected() {
+    if (!selectedSite || !validPresetKeys.has(selectedSite)) {
+      toast("请从下方列表中选择一个预设站点", "danger");
+      return;
+    }
+    const target = selectedSite;
+    addSitePopover.hidePopover?.();
+    navigate(`#site/${encodeURIComponent(target)}`);
+  }
 
   const addSitePopover = el(
     "div",
@@ -167,52 +374,72 @@ export async function renderSites(container) {
         class: "stack sm-gap",
         onSubmit: (e) => {
           e.preventDefault();
-          const name = addSiteInput.value.trim().toLowerCase();
-          if (!name) {
-            toast("请输入 gallery-dl extractor 名称", "danger");
-            addSiteInput.focus();
-            return;
-          }
-          if (!/^[a-z0-9][a-z0-9._-]*$/i.test(name)) {
-            toast("extractor 名称仅支持字母、数字、点、下划线和连字符", "danger");
-            addSiteInput.focus();
-            return;
-          }
-          addSiteInput.value = "";
-          addSitePopover.hidePopover?.();
-          navigate(`#site/${encodeURIComponent(name)}`);
+          navigateToSelected();
         },
       },
       el(
         "div",
         { class: "stack xs-gap" },
-        el("div", { class: "site-add-popover-title" }, "打开 / 新建自定义站点"),
-        el("span", { class: "hint" }, "输入 gallery-dl 支持的 extractor 名称")
+        el("div", { class: "site-add-popover-title" }, "添加站点配置"),
+        el("span", { class: "hint" }, "从 gallery-dl 预设 Extractor 中搜索站点名或网址")
       ),
-      addSiteInput,
+      pickerInput,
+      pickerList,
       el(
         "div",
         { class: "site-add-popover-foot" },
+        pickerCountEl,
         el(
-          "button",
-          {
-            type: "button",
-            class: "fl-btn sm",
-            onClick: () => addSitePopover.hidePopover?.(),
-          },
-          el("span", null, "取消")
-        ),
-        el("button", { type: "submit", class: "fl-btn accent sm" }, el("span", null, "打开配置"))
+          "div",
+          { class: "row-actions" },
+          el(
+            "button",
+            {
+              type: "button",
+              class: "fl-btn sm",
+              onClick: () => addSitePopover.hidePopover?.(),
+            },
+            el("span", null, "取消")
+          ),
+          openSiteBtn
+        )
       )
     )
   );
 
+  pickerInput.addEventListener("input", () => renderPickerList({ autoPick: true }));
+  pickerInput.addEventListener("keydown", (e) => {
+    const visible = currentMatches.slice(0, 40);
+    if (!visible.length) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      activeIndex = activeIndex < visible.length - 1 ? activeIndex + 1 : 0;
+      selectedSite = visible[activeIndex].site;
+      syncSelectionUI();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      activeIndex = activeIndex > 0 ? activeIndex - 1 : visible.length - 1;
+      selectedSite = visible[activeIndex].site;
+      syncSelectionUI();
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      if (!selectedSite && visible.length) {
+        selectedSite = visible[0].site;
+        syncSelectionUI();
+      }
+      navigateToSelected();
+    }
+  });
+
   addSitePopover.addEventListener("toggle", (e) => {
     if (e.newState === "open") {
+      pickerInput.value = "";
+      selectedSite = "";
+      activeIndex = -1;
+      renderPickerList({ autoPick: false });
       positionPopoverFallback(addSitePopover, addSiteBtn);
       requestAnimationFrame(() => {
-        addSiteInput.focus();
-        addSiteInput.select();
+        pickerInput.focus();
       });
     }
   });
@@ -225,7 +452,7 @@ export async function renderSites(container) {
         body: syncRes.token
           ? `同步令牌已就绪 · 已归档 ${syncRes.count ?? 0} 条推文 ID（Archive ${syncRes.sources?.archive_sqlite ?? 0} / 磁盘 ${syncRes.sources?.disk ?? 0} / like.js ${syncRes.sources?.archive_js ?? 0} / 浏览器 ${syncRes.sources?.browser ?? 0}）`
           : "进入 Twitter 站点配置可获取同步令牌与一键油猴脚本",
-        actions: [el("a", { class: "fl-btn sm", href: "#site/twitter" }, "管理同步", icon("chevron-right", 13))],
+        actions: [el("a", { class: "fl-btn sm", href: "#site/twitter" }, el("span", null, "管理同步"), icon("chevron-right", 13))],
       })
     : null;
 
@@ -238,7 +465,7 @@ export async function renderSites(container) {
       pageHead({
         eyebrow: "Sites & credentials",
         title: "站点与凭据",
-        subtitle: "管理各站 Cookie、账号秘钥、Skip 覆盖与 ExifTool 后处理规则",
+        subtitle: "仅展示已在全局配置中的站点；可通过右上角按预设 Extractor 添加新站点",
         actions: [addSiteBtn, addSitePopover],
       }),
       twitterCard,
@@ -251,27 +478,13 @@ export async function renderSites(container) {
           icon("search", 15),
           el("input", {
             type: "search",
-            placeholder: "搜索站点名称或域名，如 x.com、fanbox、patreon、pixiv…",
-            "aria-label": "搜索站点",
+            placeholder: "搜索已配置站点名称或域名，如 x.com、pixiv…",
+            "aria-label": "搜索已配置站点",
             onInput: (e) => {
               searchQuery = e.target.value.trim().toLowerCase();
               renderGrid();
             },
           })
-        ),
-        el(
-          "label",
-          { class: "switch-inline" },
-          el("input", {
-            type: "checkbox",
-            role: "switch",
-            switch: true,
-            onChange: (e) => {
-              onlyConfigured = e.target.checked;
-              renderGrid();
-            },
-          }),
-          el("span", null, "仅显示已配置的站点")
         ),
         countEl
       ),

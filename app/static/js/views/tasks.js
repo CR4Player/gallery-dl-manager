@@ -23,6 +23,7 @@ export async function renderTasks(container, _route, ctx) {
   const selectedIds = new Set();
   let query = "";
   let filterEnabled = "all";
+  let selectMode = false;
   let showCreateForm = false;
 
   const page = el("div", { class: "page-body" });
@@ -65,14 +66,26 @@ export async function renderTasks(container, _route, ctx) {
     overview = overviewRes;
   }
 
+  let multiSelectBtn = null;
+
+  function syncMultiSelectBtn() {
+    if (!multiSelectBtn) return;
+    multiSelectBtn.className = selectMode ? "fl-btn accent sm" : "fl-btn sm";
+    multiSelectBtn.setAttribute("aria-pressed", selectMode ? "true" : "false");
+    multiSelectBtn.replaceChildren(
+      icon(selectMode ? "x" : "check-circle", 14),
+      el("span", null, selectMode ? "退出多选" : "多选管理")
+    );
+  }
+
   function renderBatchBar() {
     batchBar.replaceChildren();
-    if (!selectedIds.size) {
+    if (!selectMode) {
       batchBar.classList.add("hidden");
       return;
     }
     batchBar.classList.remove("hidden");
-    batchBar.className = "fl-infobar info";
+    batchBar.className = selectedIds.size ? "fl-infobar info" : "fl-infobar";
     const runBatch = async (action, label) => {
       if (action === "delete") {
         const ok = await confirmModal({
@@ -90,6 +103,8 @@ export async function renderTasks(container, _route, ctx) {
         });
         toast(`已对 ${selectedIds.size} 个任务执行：${label}`);
         selectedIds.clear();
+        selectMode = false;
+        syncMultiSelectBtn();
         await fetchData();
         await ctx?.refreshHeader?.();
         renderList();
@@ -99,29 +114,44 @@ export async function renderTasks(container, _route, ctx) {
       }
     };
 
+    const actions = [];
+    if (selectedIds.size) {
+      actions.push(
+        el("button", { type: "button", class: "fl-btn sm", onClick: () => runBatch("enable", "批量启用") }, el("span", null, "启用选中")),
+        el("button", { type: "button", class: "fl-btn sm", onClick: () => runBatch("disable", "批量暂停") }, el("span", null, "暂停选中")),
+        el("button", { type: "button", class: "fl-btn danger sm", onClick: () => runBatch("delete", "批量删除") }, icon("trash", 14), el("span", null, "删除选中"))
+      );
+    }
+    actions.push(
+      el(
+        "button",
+        {
+          type: "button",
+          class: "fl-btn subtle sm",
+          onClick: () => {
+            selectedIds.clear();
+            selectMode = false;
+            syncMultiSelectBtn();
+            renderList();
+            renderBatchBar();
+          },
+        },
+        el("span", null, "退出多选")
+      )
+    );
+
     batchBar.append(
       el("span", { class: "infobar-icon" }, icon("check-circle", 16)),
-      el("div", { class: "infobar-body" }, el("strong", null, `已选择 ${selectedIds.size} 个任务`)),
       el(
         "div",
-        { class: "infobar-actions" },
-        el("button", { type: "button", class: "fl-btn sm", onClick: () => runBatch("enable", "批量启用") }, "启用选中"),
-        el("button", { type: "button", class: "fl-btn sm", onClick: () => runBatch("disable", "批量暂停") }, "暂停选中"),
-        el("button", { type: "button", class: "fl-btn danger sm", onClick: () => runBatch("delete", "批量删除") }, icon("trash", 14), "删除选中"),
+        { class: "infobar-body" },
         el(
-          "button",
-          {
-            type: "button",
-            class: "fl-btn subtle sm",
-            onClick: () => {
-              selectedIds.clear();
-              renderList();
-              renderBatchBar();
-            },
-          },
-          "取消选择"
+          "strong",
+          null,
+          selectedIds.size ? `已选择 ${selectedIds.size} 个任务` : "多选模式：勾选左侧任务以批量启用、暂停或删除"
         )
-      )
+      ),
+      el("div", { class: "infobar-actions" }, ...actions)
     );
   }
 
@@ -333,11 +363,34 @@ export async function renderTasks(container, _route, ctx) {
       return;
     }
 
+    let headLead = el("span", { style: { textAlign: "center" } }, "启停");
+    if (selectMode) {
+      const allChecked = filtered.length > 0 && filtered.every((t) => selectedIds.has(t.id));
+      const someChecked = filtered.some((t) => selectedIds.has(t.id));
+      const selectAllCb = el("input", {
+        type: "checkbox",
+        class: "checkbox-custom",
+        checked: allChecked,
+        "aria-label": "全选当前筛选任务",
+        onChange: (e) => {
+          if (e.target.checked) {
+            filtered.forEach((t) => selectedIds.add(t.id));
+          } else {
+            filtered.forEach((t) => selectedIds.delete(t.id));
+          }
+          renderList();
+          renderBatchBar();
+        },
+      });
+      if (!allChecked && someChecked) selectAllCb.indeterminate = true;
+      headLead = el("span", { class: "task-lead" }, selectAllCb);
+    }
+
     listWrap.appendChild(
       el(
         "div",
         { class: "task-list-head" },
-        el("span", null, ""),
+        headLead,
         el("span", null, "任务与目标"),
         el("span", null, "调度计划"),
         el("span", null, "状态"),
@@ -346,7 +399,7 @@ export async function renderTasks(container, _route, ctx) {
     );
 
     for (const t of filtered) {
-      const checked = selectedIds.has(t.id);
+      const checked = selectMode && selectedIds.has(t.id);
       const hasUrls = Array.isArray(t.urls) && t.urls.length > 0;
       const urlPart = hasUrls ? `${t.urls[0]}${t.urls.length > 1 ? ` (+${t.urls.length - 1})` : ""}` : "";
       const urlSummary =
@@ -362,13 +415,9 @@ export async function renderTasks(container, _route, ctx) {
       const nextAt = Array.isArray(t.next_runs) && t.next_runs.length ? t.next_runs[0] : null;
       const sitesList = Array.isArray(t.sites) ? t.sites : [];
 
-      const row = el(
-        "div",
-        { class: `task-row${checked ? " selected" : ""}` },
-        el(
-          "div",
-          { class: "task-lead" },
-          el("input", {
+      let row;
+      const leadControl = selectMode
+        ? el("input", {
             type: "checkbox",
             class: "checkbox-custom",
             checked,
@@ -376,11 +425,12 @@ export async function renderTasks(container, _route, ctx) {
             onChange: (e) => {
               if (e.target.checked) selectedIds.add(t.id);
               else selectedIds.delete(t.id);
-              row.classList.toggle("selected", e.target.checked);
+              row?.classList.toggle("selected", e.target.checked);
+              renderList();
               renderBatchBar();
             },
-          }),
-          el("input", {
+          })
+        : el("input", {
             type: "checkbox",
             role: "switch",
             switch: true,
@@ -404,8 +454,12 @@ export async function renderTasks(container, _route, ctx) {
                 toast(`切换失败：${err.message}`, "danger");
               }
             },
-          })
-        ),
+          });
+
+      row = el(
+        "div",
+        { class: `task-row${checked ? " selected" : ""}` },
+        el("div", { class: "task-lead" }, leadControl),
         el(
           "div",
           { class: "task-main" },
@@ -458,6 +512,12 @@ export async function renderTasks(container, _route, ctx) {
               title: "立即运行",
               "aria-label": `立即运行 ${t.name}`,
               onClick: async () => {
+                const ok = await confirmModal({
+                  title: "确认立即运行",
+                  message: `确定立即运行定时任务「${t.name || `任务 #${t.id}`}」吗？`,
+                  okText: "立即运行",
+                });
+                if (!ok) return;
                 try {
                   const res = await api.post(`/api/tasks/${t.id}/run`, { simulate: false });
                   if (res?.already_active) {
@@ -480,6 +540,12 @@ export async function renderTasks(container, _route, ctx) {
               title: "模拟试跑 (-s)",
               "aria-label": `模拟试跑 ${t.name}`,
               onClick: async () => {
+                const ok = await confirmModal({
+                  title: "确认模拟试跑",
+                  message: `确定对定时任务「${t.name || `任务 #${t.id}`}」执行模拟试跑吗？（仅解析与校验，不实际下载文件）`,
+                  okText: "开始试跑",
+                });
+                if (!ok) return;
                 try {
                   const res = await api.post(`/api/tasks/${t.id}/run`, { simulate: true });
                   if (res?.already_active) {
@@ -531,6 +597,24 @@ export async function renderTasks(container, _route, ctx) {
     )
   );
 
+  multiSelectBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "fl-btn sm",
+      "aria-pressed": "false",
+      onClick: () => {
+        selectMode = !selectMode;
+        if (!selectMode) selectedIds.clear();
+        syncMultiSelectBtn();
+        renderList();
+        renderBatchBar();
+      },
+    },
+    icon("check-circle", 14),
+    el("span", null, "多选管理")
+  );
+
   page.append(
     pageHead({
       eyebrow: "Scheduler",
@@ -548,7 +632,7 @@ export async function renderTasks(container, _route, ctx) {
             },
           },
           icon("plus", 14),
-          "新建定时任务"
+          el("span", null, "新建定时任务")
         ),
       ],
     }),
@@ -569,7 +653,8 @@ export async function renderTasks(container, _route, ctx) {
           },
         })
       ),
-      el("div", { class: "fl-seg-group", role: "group", "aria-label": "按状态筛选" }, ...filterButtons)
+      el("div", { class: "fl-seg-group", role: "group", "aria-label": "按状态筛选" }, ...filterButtons),
+      multiSelectBtn
     ),
     batchBar,
     createSlot,

@@ -17,7 +17,7 @@ from app.config_manager import (
     save_postprocess_site_configs,
 )
 from app.db import Database
-from app.insights import compute_effective_config
+from app.insights import compute_effective_config, list_available_extractors
 from app.runner import TaskManager
 
 
@@ -260,6 +260,7 @@ class ApiAndRunnerFixesTests(unittest.TestCase):
                 ("/static/js/ui.js", "javascript"),
                 ("/api/dashboard", "application/json"),
                 ("/api/sites/health", "application/json"),
+                ("/api/extractors", "application/json"),
                 ("/api/tasks", "application/json"),
                 ("/api/runs", "application/json"),
                 ("/api/config/overview", "application/json"),
@@ -270,6 +271,14 @@ class ApiAndRunnerFixesTests(unittest.TestCase):
                 self.assertIn(expected_ct, hdrs.get("content-type", ""), f"{path} headers={hdrs}")
 
         asyncio.run(_scenario())
+
+    def test_list_available_extractors_contains_presets(self) -> None:
+        items = list_available_extractors()
+        by_site = {item["site"]: item for item in items}
+        for key in ("twitter", "pixiv", "bluesky", "mastodon"):
+            self.assertIn(key, by_site)
+            self.assertTrue(by_site[key]["label"])
+            self.assertIsInstance(by_site[key]["domains"], list)
 
 
 if __name__ == "__main__":

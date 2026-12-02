@@ -29,7 +29,6 @@ export async function renderActivity(container, _route, ctx) {
     const stats = dash?.stats || {};
     const activeRuns = Array.isArray(dash?.active_runs) ? dash.active_runs : [];
     const recentRuns = Array.isArray(dash?.recent_runs) ? dash.recent_runs : [];
-    const recentAlerts = Array.isArray(dash?.recent_alerts) ? dash.recent_alerts : [];
     const upcoming = Array.isArray(dash?.upcoming_tasks) ? dash.upcoming_tasks : [];
     const storage = dash?.storage_summary || {};
     const siteHealth = Array.isArray(sitesRes?.sites) ? sitesRes.sites : [];
@@ -42,8 +41,8 @@ export async function renderActivity(container, _route, ctx) {
         title: "动态总览",
         subtitle: `Archive 去重条目 ${storage.archive_entries ?? 0} · Twitter 红心库 ${storage.twitter_sync_ids ?? 0} · NAS 列表 ${storage.input_files_count ?? 0}`,
         actions: [
-          el("button", { type: "button", class: "fl-btn sm", onClick: loadAndRender }, icon("refresh", 14), "刷新状态"),
-          el("button", { type: "button", class: "fl-btn accent sm", onClick: () => ctx?.openNewDownload?.() }, icon("plus", 14), "新建下载"),
+          el("button", { type: "button", class: "fl-btn sm", onClick: loadAndRender }, icon("refresh", 14), el("span", null, "刷新状态")),
+          el("button", { type: "button", class: "fl-btn accent sm", onClick: () => ctx?.openNewDownload?.() }, icon("plus", 14), el("span", null, "新建下载")),
         ],
       })
     );
@@ -146,58 +145,17 @@ export async function renderActivity(container, _route, ctx) {
       )
     );
 
-    if (recentAlerts.length) {
-      const alertRows = recentAlerts.slice(0, 4).map((r) => {
-        const tone = r.status === "partial" ? "warn" : "danger";
-        return el(
-          "div",
-          { class: "fl-sub-card row-actions between", style: { alignItems: "center" } },
-          el(
-            "div",
-            { class: "row-actions", style: { minWidth: 0, flex: 1 } },
-            el("span", { class: `health-dot ${tone === "warn" ? "warn" : "error"}`, style: { flex: "none" } }),
-            el(
-              "div",
-              { class: "stack xs-gap", style: { minWidth: 0 } },
-              el("strong", { class: "sm" }, `#${r.id} ${r.task_name}`),
-              el("span", { class: "muted xs" }, r.error_summary || r.error_category || `状态：${r.status}`)
-            )
-          ),
-          el(
-            "button",
-            { type: "button", class: "fl-btn sm", onClick: () => navigate(`#runs/${r.id}`) },
-            icon("file-text", 14),
-            "查看日志"
-          )
-        );
-      });
-
-      page.appendChild(
-        el(
-          "section",
-          { class: "fl-card stack sm-gap" },
-          cardHead(`近期异常运行 (${recentAlerts.length})`, { iconName: "alert", subtitle: "需要关注的失败、认证失效或部分失败记录" }),
-          ...alertRows
-        )
+    // Live / queued card (shown only when runs are active or queued)
+    if (activeRuns.length) {
+      const queueCard = el(
+        "section",
+        { class: "fl-card stack" },
+        cardHead("正在运行与等待队列", {
+          iconName: "zap",
+          subtitle: `${activeRuns.length} 个活动任务`,
+          actions: [el("a", { class: "fl-btn subtle xs", href: "#runs" }, el("span", null, "全部记录"), icon("chevron-right", 13))],
+        })
       );
-    }
-
-    const leftCol = el("div", { class: "dashboard-col" });
-    const rightCol = el("div", { class: "dashboard-col" });
-
-    // Live / queued card
-    const queueCard = el(
-      "section",
-      { class: "fl-card stack" },
-      cardHead("正在运行与等待队列", {
-        iconName: "zap",
-        subtitle: activeRuns.length ? `${activeRuns.length} 个活动任务` : "空闲",
-        actions: [el("a", { class: "fl-btn subtle xs", href: "#runs" }, "全部记录", icon("chevron-right", 13))],
-      })
-    );
-    if (!activeRuns.length) {
-      queueCard.appendChild(emptyState("当前没有正在运行或排队中的下载任务", "zap", "队列空闲"));
-    } else {
       for (const r of activeRuns) {
         queueCard.appendChild(
           el(
@@ -236,22 +194,25 @@ export async function renderActivity(container, _route, ctx) {
                 },
               },
               icon("pause", 13),
-              "中止"
+              el("span", null, "中止")
             )
           )
         );
       }
+      page.appendChild(queueCard);
     }
-    leftCol.appendChild(queueCard);
 
-    // Upcoming scheduled tasks
+    const leftCol = el("div", { class: "dashboard-col" });
+    const rightCol = el("div", { class: "dashboard-col" });
+
+    // Upcoming scheduled tasks (top-left)
     const upCard = el(
       "section",
       { class: "fl-card stack" },
       cardHead("即将执行的定时任务", {
         iconName: "clock",
         subtitle: "按 Cron 自动触发",
-        actions: [el("a", { class: "fl-btn subtle xs", href: "#tasks" }, "管理任务", icon("chevron-right", 13))],
+        actions: [el("a", { class: "fl-btn subtle xs", href: "#tasks" }, el("span", null, "管理任务"), icon("chevron-right", 13))],
       })
     );
     if (!upcoming.length) {
@@ -274,6 +235,12 @@ export async function renderActivity(container, _route, ctx) {
                 type: "button",
                 class: "fl-btn sm",
                 onClick: async () => {
+                  const ok = await confirmModal({
+                    title: "确认立即运行",
+                    message: `确定立即运行定时任务「${t.name || `任务 #${t.id}`}」吗？`,
+                    okText: "立即运行",
+                  });
+                  if (!ok) return;
                   try {
                     const res = await api.post(`/api/tasks/${t.id}/run`, { simulate: false });
                     if (res?.already_active) {
@@ -288,7 +255,7 @@ export async function renderActivity(container, _route, ctx) {
                 },
               },
               icon("play", 13),
-              "立即运行"
+              el("span", null, "立即运行")
             )
           )
         );
@@ -296,13 +263,55 @@ export async function renderActivity(container, _route, ctx) {
     }
     leftCol.appendChild(upCard);
 
-    // Recent runs
+    // Site health (left column below upcoming tasks; configured sites only)
+    const configuredSites = siteHealth.filter((s) => s && s.configured);
+    if (configuredSites.length) {
+      const rank = { error: 0, warn: 1, ok: 2, unknown: 3 };
+      const sortedSites = [...configuredSites].sort((a, b) => {
+        const ra = rank[a.health || "unknown"] ?? 9;
+        const rb = rank[b.health || "unknown"] ?? 9;
+        if (ra !== rb) return ra - rb;
+        return String(a.site || "").localeCompare(String(b.site || ""));
+      });
+      const visibleSites = sortedSites.slice(0, 8);
+
+      leftCol.appendChild(
+        el(
+          "section",
+          { class: "fl-card stack" },
+          cardHead("站点凭据健康状态", {
+            iconName: "shield",
+            subtitle: "已配置站点与认证探测概况",
+            actions: [el("a", { class: "fl-btn subtle xs", href: "#sites" }, el("span", null, "站点配置"), icon("chevron-right", 13))],
+          }),
+          el(
+            "div",
+            { class: "site-health-grid" },
+            ...visibleSites.map((s) =>
+              el(
+                "a",
+                { class: "site-health-chip", href: `#site/${encodeURIComponent(s.site)}` },
+                el(
+                  "span",
+                  { class: "site-health-name" },
+                  el("span", { class: `health-dot ${s.health || "unknown"}` }),
+                  el("span", null, SITE_LABELS[s.site] || s.site)
+                ),
+                healthBadge(s.health, s.health === "unknown" ? "已配置" : undefined)
+              )
+            )
+          )
+        )
+      );
+    }
+
+    // Recent runs (right column)
     const recentCard = el(
       "section",
       { class: "fl-card stack" },
       cardHead("最近运行结果", {
         iconName: "terminal",
-        actions: [el("a", { class: "fl-btn subtle xs", href: "#runs" }, "完整记录", icon("chevron-right", 13))],
+        actions: [el("a", { class: "fl-btn subtle xs", href: "#runs" }, el("span", null, "完整记录"), icon("chevron-right", 13))],
       })
     );
     if (!recentRuns.length) {
@@ -335,34 +344,6 @@ export async function renderActivity(container, _route, ctx) {
       }
     }
     rightCol.appendChild(recentCard);
-
-    // Site health
-    if (siteHealth.length) {
-      rightCol.appendChild(
-        el(
-          "section",
-          { class: "fl-card stack" },
-          cardHead("站点凭据健康状态", {
-            iconName: "shield",
-            subtitle: "Cookie 与登录态的最新探测结果",
-            actions: [el("a", { class: "fl-btn subtle xs", href: "#sites" }, "站点配置", icon("chevron-right", 13))],
-          }),
-          el(
-            "div",
-            { class: "site-health-grid" },
-            ...siteHealth.slice(0, 8).map((s) =>
-              el(
-                "a",
-                { class: "site-health-chip", href: `#site/${encodeURIComponent(s.site)}` },
-                el("span", { class: `health-dot ${s.health || "unknown"}` }),
-                el("span", null, SITE_LABELS[s.site] || s.site),
-                healthBadge(s.health)
-              )
-            )
-          )
-        )
-      );
-    }
 
     page.appendChild(el("div", { class: "dashboard-grid" }, leftCol, rightCol));
     container.replaceChildren(page);

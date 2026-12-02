@@ -287,7 +287,6 @@ async function refreshAlerts() {
 
 function initHeaderActions() {
   const openDownload = () => openDownloadDrawer();
-  document.getElementById("open-download-btn")?.addEventListener("click", openDownload);
   document.getElementById("open-download-btn-mobile")?.addEventListener("click", openDownload);
 
   const schedBtn = document.getElementById("scheduler-pill");

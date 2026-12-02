@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import re
 import shlex
@@ -675,4 +676,116 @@ def parse_gallery_dl_k_output(text: str) -> list[dict[str, Any]]:
         is_date = bool(_DATE_KEY_RE.search(k) or _ISO_SAMPLE_RE.match(sample))
         items.append({"key": k, "sample": sample, "is_date": is_date})
     items.sort(key=lambda x: (not x["is_date"], x["key"]))
+    return items
+
+
+BUILTIN_EXTRACTORS: dict[str, tuple[str, list[str]]] = {
+    "twitter": ("Twitter / X", ["twitter.com", "x.com"]),
+    "bluesky": ("Bluesky", ["bsky.app", "bsky.social"]),
+    "pixiv": ("Pixiv", ["pixiv.net", "pximg.net"]),
+    "fanbox": ("Pixiv FANBOX", ["fanbox.cc"]),
+    "patreon": ("Patreon", ["patreon.com"]),
+    "rule34": ("Rule34", ["rule34.xxx"]),
+    "instagram": ("Instagram", ["instagram.com"]),
+    "deviantart": ("DeviantArt", ["deviantart.com"]),
+    "danbooru": ("Danbooru", ["danbooru.donmai.us"]),
+    "kemonoparty": ("Kemono", ["kemono.su", "kemono.party", "coomer.su"]),
+    "reddit": ("Reddit", ["reddit.com", "redd.it"]),
+    "tumblr": ("Tumblr", ["tumblr.com"]),
+    "weibo": ("微博 Weibo", ["weibo.com", "weibo.cn"]),
+    "gelbooru": ("Gelbooru", ["gelbooru.com"]),
+    "e621": ("e621", ["e621.net"]),
+    "misskey": ("Misskey", ["misskey.io"]),
+    "bilibili": ("Bilibili", ["bilibili.com", "b23.tv"]),
+    "artstation": ("ArtStation", ["artstation.com"]),
+    "behance": ("Behance", ["behance.net"]),
+    "bunkr": ("Bunkr", ["bunkr.si", "bunkr.cr"]),
+    "catbox": ("Catbox", ["catbox.moe"]),
+    "civitai": ("Civitai", ["civitai.com"]),
+    "coomer": ("Coomer", ["coomer.su"]),
+    "cyberdrop": ("Cyberdrop", ["cyberdrop.me"]),
+    "derpibooru": ("Derpibooru", ["derpibooru.org"]),
+    "ehentai": ("E-Hentai", ["e-hentai.org"]),
+    "exhentai": ("ExHentai", ["exhentai.org"]),
+    "fantia": ("Fantia", ["fantia.jp"]),
+    "flickr": ("Flickr", ["flickr.com"]),
+    "furaffinity": ("Fur Affinity", ["furaffinity.net"]),
+    "hentaifoundry": ("Hentai Foundry", ["hentai-foundry.com"]),
+    "hitomi": ("Hitomi.la", ["hitomi.la"]),
+    "imgur": ("Imgur", ["imgur.com"]),
+    "inkbunny": ("Inkbunny", ["inkbunny.net"]),
+    "iwara": ("Iwara", ["iwara.tv"]),
+    "kemono": ("Kemono", ["kemono.su", "kemono.party"]),
+    "lofter": ("LOFTER", ["lofter.com"]),
+    "mangadex": ("MangaDex", ["mangadex.org"]),
+    "mastodon": ("Mastodon", ["mastodon.social"]),
+    "nhentai": ("nhentai", ["nhentai.net"]),
+    "nijie": ("Nijie", ["nijie.info"]),
+    "paheal": ("Rule34 Paheal", ["rule34.paheal.net"]),
+    "pinterest": ("Pinterest", ["pinterest.com"]),
+    "plurk": ("Plurk", ["plurk.com"]),
+    "poipiku": ("Poipiku", ["poipiku.com"]),
+    "rule34us": ("Rule34.us", ["rule34.us"]),
+    "rule34xyz": ("Rule34.xyz", ["rule34.xyz"]),
+    "safebooru": ("Safebooru", ["safebooru.org"]),
+    "sankaku": ("Sankaku Complex", ["chan.sankakucomplex.com", "sankaku.app"]),
+    "skeb": ("Skeb", ["skeb.jp"]),
+    "subscribestar": ("SubscribeStar", ["subscribestar.adult", "subscribestar.com"]),
+    "threads": ("Threads", ["threads.net"]),
+    "tiktok": ("TikTok", ["tiktok.com"]),
+    "tsumino": ("Tsumino", ["tsumino.com"]),
+    "unsplash": ("Unsplash", ["unsplash.com"]),
+    "vk": ("VK", ["vk.com"]),
+    "wallhaven": ("Wallhaven", ["wallhaven.cc"]),
+    "weasyl": ("Weasyl", ["weasyl.com"]),
+    "xfolio": ("Xfolio", ["xfolio.jp"]),
+    "yandere": ("yande.re", ["yande.re"]),
+    "zerochan": ("Zerochan", ["zerochan.net"]),
+}
+
+
+@functools.lru_cache(maxsize=1)
+def list_available_extractors() -> list[dict[str, Any]]:
+    """Return sorted gallery-dl preset extractors merged with curated metadata."""
+    catalog: dict[str, dict[str, Any]] = {}
+    for key, (label, domains) in BUILTIN_EXTRACTORS.items():
+        catalog[key] = {
+            "site": key,
+            "label": label,
+            "domains": list(domains),
+        }
+
+    try:
+        import gallery_dl.extractor as gdl_extractor
+
+        for cls in gdl_extractor.extractors():
+            cat = str(getattr(cls, "category", "") or "").strip().lower()
+            if not cat or cat in ("test", "generic", "noop"):
+                continue
+            entry = catalog.setdefault(
+                cat,
+                {
+                    "site": cat,
+                    "label": BUILTIN_EXTRACTORS.get(cat, (cat,))[0],
+                    "domains": list(SITE_DOMAINS.get(cat, [])),
+                },
+            )
+            seen_doms = set(entry["domains"])
+            candidates: list[str] = []
+            root = getattr(cls, "root", None)
+            if isinstance(root, str) and root:
+                candidates.append(root)
+            example = getattr(cls, "example", None)
+            if isinstance(example, str) and example:
+                candidates.append(example)
+            for raw in candidates:
+                host = _extract_hostname(raw)
+                if host and host not in seen_doms:
+                    seen_doms.add(host)
+                    entry["domains"].append(host)
+    except Exception:
+        pass
+
+    items = list(catalog.values())
+    items.sort(key=lambda x: x["site"])
     return items

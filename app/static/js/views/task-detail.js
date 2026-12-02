@@ -523,6 +523,15 @@ export async function renderTaskDetail(container, route, ctx) {
   const saveBtn = el("button", { type: "submit", class: "fl-btn accent" }, icon("save", 15), el("span", null, "保存修改"));
 
   const runNow = async (simulate) => {
+    const label = currentName || task.name || `任务 #${taskId}`;
+    const ok = await confirmModal({
+      title: simulate ? "确认模拟试跑" : "确认立即运行",
+      message: simulate
+        ? `确定对定时任务「${label}」执行模拟试跑吗？（仅解析与校验，不实际下载文件）`
+        : `确定立即运行定时任务「${label}」吗？`,
+      okText: simulate ? "开始试跑" : "立即运行",
+    });
+    if (!ok) return;
     try {
       const res = await api.post(`/api/tasks/${encodeURIComponent(taskId)}/run`, { simulate });
       if (res?.already_active) {

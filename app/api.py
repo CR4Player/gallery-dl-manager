@@ -1289,6 +1289,11 @@ def create_app(db: Database | None = None) -> Starlette:
         conf = load_global_config(database)
         return JSONResponse({"sites": insights.compute_sites_health(database, conf, settings)})
 
+    async def api_extractors_list(request: Request) -> Response:
+        if err := _guard_api(request):
+            return err
+        return JSONResponse({"extractors": insights.list_available_extractors()})
+
     async def api_events_stream(request: Request) -> Response:
         if not _is_authenticated(request):
             return JSONResponse({"error": "未登录或会话已过期"}, status_code=401)
@@ -1610,6 +1615,7 @@ def create_app(db: Database | None = None) -> Starlette:
         Route("/api/config/proxy-test", api_config_proxy_test, methods=["POST"]),
         Route("/api/config/postprocess-preview", api_config_postprocess_preview, methods=["POST"]),
         Route("/api/sites/health", api_sites_health, methods=["GET"]),
+        Route("/api/extractors", api_extractors_list, methods=["GET"]),
         Route("/api/config/site/{site:str}", api_config_site_get, methods=["GET"]),
         Route("/api/config/site/{site:str}", api_config_site_put, methods=["PUT"]),
         Route("/api/config/site/{site:str}", api_config_site_delete, methods=["DELETE"]),
