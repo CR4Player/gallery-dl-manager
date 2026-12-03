@@ -11,6 +11,7 @@ import logging
 import mimetypes
 import os
 import re
+import shlex
 import socket
 import sqlite3
 import time
@@ -51,8 +52,10 @@ from app.config_manager import (
     import_legacy_if_needed,
     list_input_files,
     load_global_config,
+    mask_config_secrets,
     parse_cookies_input,
     redact_text,
+    restore_masked_secrets,
     save_global_config,
     save_input_file,
     save_postprocess_site_configs,
@@ -207,6 +210,147 @@ def _require_csrf(request: Request) -> Response | None:
         if request.headers.get("X-Requested-With") != "fetch":
             return JSONResponse({"error": "Missing X-Requested-With header"}, status_code=403)
     return None
+
+
+class BadRequestError(ValueError):
+    """Client error that maps to HTTP 400 (subclasses ValueError so existing handlers return 400)."""
+
+
+async def _read_json_object(request: Request) -> dict[str, Any]:
+    """Parse the request body as a JSON object. An empty body is treated as {}."""
+    raw = await request.body()
+    if not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        raise BadRequestError("请求体不是合法的 JSON") from None
+    if not isinstance(data, dict):
+        raise BadRequestError("请求体必须是 JSON 对象")
+    return data
+
+
+_TRUE_STRINGS = {"1", "true", "yes", "on"}
+_FALSE_STRINGS = {"0", "false", "no", "off", ""}
+
+
+def _parse_bool(value: Any, field: str, default: bool = False) -> bool:
+    """Strict boolean parsing: the string "false" must not become True."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in _TRUE_STRINGS:
+            return True
+        if low in _FALSE_STRINGS:
+            return False
+    raise BadRequestError(f"{field} 必须是布尔值")
+
+
+VALID_PROXY_MODES = ("inherit", "direct", "custom")
+VALID_POSTPROCESS_MODES = ("inherit", "enabled", "disabled", "custom")
+# gallery-dl `skip`: true/false, or abort/terminate/exit/enumerate with an optional ":N".
+_SKIP_MODE_RE = re.compile(r"^(?:true|false|enumerate|(?:abort|terminate|exit)(?::[0-9]+)?)$", re.ASCII)
+
+
+def _parse_choice(value: Any, field: str, choices: tuple[str, ...], default: str) -> str:
+    val = default if value is None else str(value).strip()
+    if val not in choices:
+        raise BadRequestError(f"{field} 只能是 {' / '.join(choices)}，收到 {val!r}")
+    return val
+
+
+def _parse_skip_mode(value: Any) -> str:
+    val = "" if value is None else str(value).strip()
+    if val and not _SKIP_MODE_RE.match(val.lower()):
+        raise BadRequestError(f"skip_mode 无效: {val!r}（可用 true、false、abort:N、terminate:N、exit:N、enumerate）")
+    return val
+
+
+def _parse_extra_args(value: Any) -> str:
+    val = "" if value is None else str(value).strip()
+    if val:
+        try:
+            shlex.split(val)
+        except ValueError as exc:
+            raise BadRequestError(f"额外参数无法解析（{exc}），请检查引号是否成对") from None
+    return val
+
+
+_URL_SPLIT_RE = re.compile(r",\s*(?=https?://)", re.IGNORECASE)
+
+
+def _split_url_text(raw: str) -> list[str]:
+    """Split pasted URLs by line; a comma splits only when another http(s) URL follows it.
+
+    Commas inside a URL (e.g. `?tags=a,b`) are kept.
+    """
+    out: list[str] = []
+    for line in raw.splitlines():
+        for part in _URL_SPLIT_RE.split(line):
+            item = part.strip()
+            if item and not item.startswith("#"):
+                out.append(item)
+    return out
+
+
+_LOCAL_HOST_SUFFIXES = (".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain")
+
+
+def _allowed_hosts_from_env() -> list[str] | None:
+    raw = os.environ.get("ALLOWED_HOSTS", "").strip()
+    if not raw:
+        return None
+    return [h.strip().lower() for h in raw.split(",") if h.strip()]
+
+
+def _host_without_port(host_header: str) -> str:
+    host = host_header.strip().lower()
+    if host.startswith("["):  # [ipv6]:port
+        return host[1:].split("]", 1)[0]
+    if host.count(":") == 1:
+        host = host.split(":", 1)[0]
+    return host.rstrip(".")
+
+
+def _is_local_hostname(host: str) -> bool:
+    """IP literals, localhost, single-label names and common LAN suffixes.
+
+    A DNS rebinding attack needs a public domain under the attacker's control, so these are safe.
+    """
+    if not host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    if "." not in host:
+        return True
+    return host.endswith(_LOCAL_HOST_SUFFIXES)
+
+
+def _host_is_allowed(host_header: str, allowed: list[str] | None, auth_disabled: bool) -> bool:
+    host = _host_without_port(host_header)
+    if not host:
+        # Browsers always send Host, so a request without one is not a rebinding attempt.
+        return True
+    if allowed is not None:
+        for pattern in allowed:
+            if pattern == "*" or host == pattern:
+                return True
+            if pattern.startswith("*.") and (host == pattern[2:] or host.endswith(pattern[1:])):
+                return True
+        return False
+    if not auth_disabled:
+        return True
+    return _is_local_hostname(host)
 
 
 def _task_row_to_dict(row: Any) -> dict[str, Any]:
@@ -413,7 +557,7 @@ def create_app(db: Database | None = None) -> Starlette:
         ip = _client_ip(request)
         if wait := auth.limiter.check_blocked(ip):
             return JSONResponse({"error": f"尝试次数过多，请在 {wait} 秒后重试"}, status_code=429)
-        body = await request.json()
+        body = await _read_json_object(request)
         token = str(body.get("token", ""))
         password = str(body.get("password", ""))
         try:
@@ -443,7 +587,7 @@ def create_app(db: Database | None = None) -> Starlette:
         ip = _client_ip(request)
         if wait := auth.limiter.check_blocked(ip):
             return JSONResponse({"error": f"登录失败次数过多，请在 {wait} 秒后重试"}, status_code=429)
-        body = await request.json()
+        body = await _read_json_object(request)
         password = str(body.get("password", ""))
         if not auth.verify_login(password):
             auth.limiter.record_failure(ip)
@@ -470,7 +614,7 @@ def create_app(db: Database | None = None) -> Starlette:
     async def api_auth_password(request: Request) -> Response:
         if err := _guard_api(request):
             return err
-        body = await request.json()
+        body = await _read_json_object(request)
         cur_pw = str(body.get("current_password", ""))
         new_pw = str(body.get("new_password", ""))
         try:
@@ -608,7 +752,7 @@ def create_app(db: Database | None = None) -> Starlette:
     async def api_alerts_read(request: Request) -> Response:
         if err := _guard_api(request):
             return err
-        body = await request.json()
+        body = await _read_json_object(request)
         alerts.mark_alerts_read(
             database,
             alert_key=body.get("alert_key"),
@@ -620,7 +764,7 @@ def create_app(db: Database | None = None) -> Starlette:
     async def api_alerts_clear(request: Request) -> Response:
         if err := _guard_api(request):
             return err
-        body = await request.json()
+        body = await _read_json_object(request)
         alerts.clear_alerts(
             database,
             alert_key=body.get("alert_key"),
@@ -646,10 +790,10 @@ def create_app(db: Database | None = None) -> Starlette:
     async def api_download(request: Request) -> Response:
         if err := _guard_api(request):
             return err
-        body = await request.json()
+        body = await _read_json_object(request)
         raw_urls = body.get("file_content") or body.get("urls", "")
         if isinstance(raw_urls, str):
-            urls = [u.strip() for u in raw_urls.replace(",", "\n").splitlines() if u.strip() and not u.strip().startswith("#")]
+            urls = _split_url_text(raw_urls)
         elif isinstance(raw_urls, list):
             urls = [str(u).strip() for u in raw_urls if str(u).strip() and not str(u).strip().startswith("#")]
         else:
@@ -657,7 +801,7 @@ def create_app(db: Database | None = None) -> Starlette:
         input_file = str(body.get("input_file", "")).strip()
         try:
             validate_safe_subdir(str(body.get("subdir", "")))
-            pp_mode = str(body.get("postprocess_mode", "inherit"))
+            pp_mode = _parse_choice(body.get("postprocess_mode"), "postprocess_mode", VALID_POSTPROCESS_MODES, "inherit")
             pp_date = str(body.get("postprocess_date_field", "")).strip()
             pp_cmd = str(body.get("postprocess_command", "")).strip()
             if pp_mode == "custom":
@@ -665,21 +809,21 @@ def create_app(db: Database | None = None) -> Starlette:
             run_id = manager.enqueue_adhoc(
                 urls=urls,
                 input_file=input_file,
-                proxy_mode=str(body.get("proxy_mode", "inherit")),
+                proxy_mode=_parse_choice(body.get("proxy_mode"), "proxy_mode", VALID_PROXY_MODES, "inherit"),
                 proxy_url=str(body.get("proxy_url", "")),
                 subdir=str(body.get("subdir", "")),
-                skip_mode=str(body.get("skip_mode", "")),
+                skip_mode=_parse_skip_mode(body.get("skip_mode")),
                 filename_format=str(body.get("filename_format", "")),
-                extra_args=str(body.get("extra_args", "")),
-                use_archive=bool(body.get("use_archive", False)),
-                archive_backfill=bool(body.get("archive_backfill", False)),
+                extra_args=_parse_extra_args(body.get("extra_args")),
+                use_archive=_parse_bool(body.get("use_archive"), "use_archive", False),
+                archive_backfill=_parse_bool(body.get("archive_backfill"), "archive_backfill", False),
                 archive_name=str(body.get("archive_name", "")).strip(),
                 archive_dedup_profiles=parse_dedup_profile_ids(body.get("archive_dedup_profiles")),
                 site_profiles=parse_site_profiles_map(body.get("site_profiles")),
                 postprocess_mode=pp_mode,
                 postprocess_date_field=pp_date,
                 postprocess_command=pp_cmd,
-                simulate=bool(body.get("simulate", False)),
+                simulate=_parse_bool(body.get("simulate"), "simulate", False),
                 name=str(body.get("name", "临时下载")).strip() or "临时下载",
             )
         except ValueError as exc:
@@ -735,7 +879,7 @@ def create_app(db: Database | None = None) -> Starlette:
     async def api_tasks_create(request: Request) -> Response:
         if err := _guard_api(request):
             return err
-        body = await request.json()
+        body = await _read_json_object(request)
         try:
             name = str(body.get("name", "")).strip()
             if not name:
@@ -754,11 +898,17 @@ def create_app(db: Database | None = None) -> Starlette:
             archive_name = validate_archive_name(str(body.get("archive_name", "")))
             archive_dedup_ids = parse_dedup_profile_ids(body.get("archive_dedup_profiles"))
             site_profiles_map = parse_site_profiles_map(body.get("site_profiles"))
-            pp_mode = str(body.get("postprocess_mode", "inherit"))
+            pp_mode = _parse_choice(body.get("postprocess_mode"), "postprocess_mode", VALID_POSTPROCESS_MODES, "inherit")
             pp_date = str(body.get("postprocess_date_field", "")).strip()
             pp_cmd = str(body.get("postprocess_command", "")).strip()
             if pp_mode == "custom":
                 build_postprocessor_spec(mode="custom", custom_command=pp_cmd)
+            proxy_mode = _parse_choice(body.get("proxy_mode"), "proxy_mode", VALID_PROXY_MODES, "inherit")
+            skip_mode = _parse_skip_mode(body.get("skip_mode"))
+            extra_args = _parse_extra_args(body.get("extra_args"))
+            enabled = _parse_bool(body.get("enabled"), "enabled", True)
+            use_archive = _parse_bool(body.get("use_archive"), "use_archive", False)
+            archive_backfill = use_archive and _parse_bool(body.get("archive_backfill"), "archive_backfill", False)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
@@ -777,20 +927,20 @@ def create_app(db: Database | None = None) -> Starlette:
                 (
                     name,
                     json.dumps(urls, ensure_ascii=False),
-                    1 if body.get("enabled", True) else 0,
+                    1 if enabled else 0,
                     cron_expr,
-                    str(body.get("proxy_mode", "inherit")),
+                    proxy_mode,
                     str(body.get("proxy_url", "")).strip(),
                     subdir,
-                    str(body.get("skip_mode", "")).strip(),
-                    str(body.get("extra_args", "")).strip(),
+                    skip_mode,
+                    extra_args,
                     str(body.get("filename_format", "")).strip(),
                     input_file,
                     json.dumps(site_profiles_map, ensure_ascii=False),
                     archive_name,
                     json.dumps(archive_dedup_ids),
-                    1 if body.get("use_archive", False) else 0,
-                    1 if (body.get("use_archive", False) and body.get("archive_backfill", False)) else 0,
+                    1 if use_archive else 0,
+                    1 if archive_backfill else 0,
                     pp_mode,
                     pp_date,
                     pp_cmd,
@@ -808,7 +958,7 @@ def create_app(db: Database | None = None) -> Starlette:
         if err := _guard_api(request):
             return err
         task_id = int(request.path_params["task_id"])
-        body = await request.json()
+        body = await _read_json_object(request)
         try:
             name = str(body.get("name", "")).strip()
             if not name:
@@ -827,11 +977,17 @@ def create_app(db: Database | None = None) -> Starlette:
             archive_name = validate_archive_name(str(body.get("archive_name", "")))
             archive_dedup_ids = parse_dedup_profile_ids(body.get("archive_dedup_profiles"))
             site_profiles_map = parse_site_profiles_map(body.get("site_profiles"))
-            pp_mode = str(body.get("postprocess_mode", "inherit"))
+            pp_mode = _parse_choice(body.get("postprocess_mode"), "postprocess_mode", VALID_POSTPROCESS_MODES, "inherit")
             pp_date = str(body.get("postprocess_date_field", "")).strip()
             pp_cmd = str(body.get("postprocess_command", "")).strip()
             if pp_mode == "custom":
                 build_postprocessor_spec(mode="custom", custom_command=pp_cmd)
+            proxy_mode = _parse_choice(body.get("proxy_mode"), "proxy_mode", VALID_PROXY_MODES, "inherit")
+            skip_mode = _parse_skip_mode(body.get("skip_mode"))
+            extra_args = _parse_extra_args(body.get("extra_args"))
+            enabled = _parse_bool(body.get("enabled"), "enabled", True)
+            use_archive = _parse_bool(body.get("use_archive"), "use_archive", False)
+            archive_backfill = use_archive and _parse_bool(body.get("archive_backfill"), "archive_backfill", False)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
@@ -849,20 +1005,20 @@ def create_app(db: Database | None = None) -> Starlette:
                 (
                     name,
                     json.dumps(urls, ensure_ascii=False),
-                    1 if body.get("enabled", True) else 0,
+                    1 if enabled else 0,
                     cron_expr,
-                    str(body.get("proxy_mode", "inherit")),
+                    proxy_mode,
                     str(body.get("proxy_url", "")).strip(),
                     subdir,
-                    str(body.get("skip_mode", "")).strip(),
-                    str(body.get("extra_args", "")).strip(),
+                    skip_mode,
+                    extra_args,
                     str(body.get("filename_format", "")).strip(),
                     input_file,
                     json.dumps(site_profiles_map, ensure_ascii=False),
                     archive_name,
                     json.dumps(archive_dedup_ids),
-                    1 if body.get("use_archive", False) else 0,
-                    1 if (body.get("use_archive", False) and body.get("archive_backfill", False)) else 0,
+                    1 if use_archive else 0,
+                    1 if archive_backfill else 0,
                     pp_mode,
                     pp_date,
                     pp_cmd,
@@ -894,7 +1050,7 @@ def create_app(db: Database | None = None) -> Starlette:
         task_id = int(request.path_params["task_id"])
         simulate = False
         try:
-            body = await request.json()
+            body = await _read_json_object(request)
             simulate = bool(body.get("simulate", False))
         except Exception:
             pass
@@ -932,7 +1088,7 @@ def create_app(db: Database | None = None) -> Starlette:
     async def api_tasks_batch(request: Request) -> Response:
         if err := _guard_api(request):
             return err
-        body = await request.json()
+        body = await _read_json_object(request)
         action = str(body.get("action", "")).strip()
         raw_ids = body.get("task_ids", [])
         if action not in ("enable", "disable", "delete"):
@@ -975,7 +1131,7 @@ def create_app(db: Database | None = None) -> Starlette:
     async def api_cron_preview(request: Request) -> Response:
         if err := _guard_api(request):
             return err
-        body = await request.json()
+        body = await _read_json_object(request)
         expr = str(body.get("cron_expr", ""))
         try:
             norm = cron_mod.validate_cron(expr)
@@ -1172,7 +1328,10 @@ def create_app(db: Database | None = None) -> Starlette:
         if not row:
             return JSONResponse({"error": "运行记录不存在"}, status_code=404)
         if row["task_id"] is not None:
-            new_run_id, already = manager.enqueue_task(int(row["task_id"]), trigger_type="retry", simulate=bool(row["simulate"]))
+            try:
+                new_run_id, already = manager.enqueue_task(int(row["task_id"]), trigger_type="retry", simulate=bool(row["simulate"]))
+            except ValueError:
+                return JSONResponse({"error": "该运行所属的任务已被删除，无法重试"}, status_code=404)
             return JSONResponse({"run_id": new_run_id, "already_active": already})
         raw_urls = json.loads(row["urls_json"] or "[]")
         real_urls = [str(u).strip() for u in raw_urls if str(u).strip() and not str(u).strip().startswith("file:")]
@@ -1265,7 +1424,7 @@ def create_app(db: Database | None = None) -> Starlette:
     async def api_config_settings(request: Request) -> Response:
         if err := _guard_api(request):
             return err
-        body = await request.json()
+        body = await _read_json_object(request)
         global_proxy = str(body.get("global_proxy", "")).strip()
         try:
             max_concurrency = max(1, min(3, int(body.get("max_concurrency", 1))))
@@ -1331,7 +1490,7 @@ def create_app(db: Database | None = None) -> Starlette:
     async def api_config_proxy_test(request: Request) -> Response:
         if err := _guard_api(request):
             return err
-        body = await request.json()
+        body = await _read_json_object(request)
         proxy_url = str(body.get("proxy_url", "")).strip()
         raw_test_url = str(body.get("test_url", "https://api.github.com/zen")).strip() or "https://api.github.com/zen"
         try:
@@ -1606,7 +1765,7 @@ def create_app(db: Database | None = None) -> Starlette:
     async def api_site_profiles_create(request: Request) -> Response:
         if err := _guard_api(request):
             return err
-        body = await request.json()
+        body = await _read_json_object(request)
         site = str(body.get("site", "")).strip().lower()
         if not site:
             return JSONResponse({"error": "请选择站点标识"}, status_code=400)
@@ -1655,7 +1814,7 @@ def create_app(db: Database | None = None) -> Starlette:
         prof = get_site_profile(database, profile_id)
         if prof is None:
             return JSONResponse({"error": "站点档案不存在"}, status_code=404)
-        body = await request.json()
+        body = await _read_json_object(request)
         try:
             site_cfg, next_pp, next_ic, archive_name = _merge_profile_payload(
                 prof["site"],
@@ -1705,7 +1864,7 @@ def create_app(db: Database | None = None) -> Starlette:
         site = request.path_params["site"].strip().lower()
         if not site:
             return JSONResponse({"error": "站点名不能为空"}, status_code=400)
-        body = await request.json()
+        body = await _read_json_object(request)
         prof = get_default_site_profile(database, site)
         try:
             if prof is None:
@@ -1758,7 +1917,7 @@ def create_app(db: Database | None = None) -> Starlette:
     async def api_config_postprocess_preview(request: Request) -> Response:
         if err := _guard_api(request):
             return err
-        body = await request.json()
+        body = await _read_json_object(request)
         mode = str(body.get("mode", "builtin"))
         return JSONResponse(
             describe_postprocess_preview(
@@ -1946,7 +2105,7 @@ def create_app(db: Database | None = None) -> Starlette:
     async def api_config_effective(request: Request) -> Response:
         if err := _guard_api(request):
             return err
-        body = await request.json()
+        body = await _read_json_object(request)
         try:
             res = insights.compute_effective_config(database, body if isinstance(body, dict) else {})
         except ValueError as exc:
@@ -2006,7 +2165,7 @@ def create_app(db: Database | None = None) -> Starlette:
     async def api_probe_metadata(request: Request) -> Response:
         if err := _guard_api(request):
             return err
-        body = await request.json()
+        body = await _read_json_object(request)
         raw_url = str(body.get("url", "")).strip()
         proxy_mode = str(body.get("proxy_mode", "inherit")).strip() or "inherit"
         proxy_url = str(body.get("proxy_url", "")).strip()
@@ -2078,12 +2237,15 @@ def create_app(db: Database | None = None) -> Starlette:
         if err := _guard_api(request):
             return err
         conf = load_global_config(database)
+        if request.query_params.get("reveal") not in ("1", "true"):
+            # Secrets stay write-only unless explicitly requested; PUT puts the placeholders back.
+            conf = mask_config_secrets(conf)
         return JSONResponse({"config_json": json.dumps(conf, ensure_ascii=False, indent=2)})
 
     async def api_config_raw_put(request: Request) -> Response:
         if err := _guard_api(request):
             return err
-        body = await request.json()
+        body = await _read_json_object(request)
         raw_text = str(body.get("config_json", ""))
         note = str(body.get("note", "手动编辑 JSON 配置")).strip() or "手动编辑 JSON 配置"
         try:
@@ -2092,6 +2254,10 @@ def create_app(db: Database | None = None) -> Starlette:
                 raise ValueError("根配置必须是 JSON 对象")
         except Exception as exc:
             return JSONResponse({"error": f"JSON 格式错误: {exc}"}, status_code=400)
+        try:
+            parsed = restore_masked_secrets(parsed, load_global_config(database))
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         snap_id = save_global_config(database, parsed, note=note)
         sync_all_legacy_sites_to_profiles(database)
         manager.emit_global({"type": "config_changed"})
@@ -2130,7 +2296,7 @@ def create_app(db: Database | None = None) -> Starlette:
                 raw_bytes = await upload.read()
                 content = raw_bytes.decode("utf-8", errors="replace")
             else:
-                body = await request.json()
+                body = await _read_json_object(request)
                 filename = str(body.get("filename", ""))
                 content = str(body.get("content", ""))
             meta = save_input_file(filename, content)
@@ -2157,25 +2323,27 @@ def create_app(db: Database | None = None) -> Starlette:
             logs = conn.execute(
                 "SELECT * FROM notification_logs ORDER BY id DESC LIMIT 30"
             ).fetchall()
-        return JSONResponse({"config": cfg, "logs": [dict(r) for r in logs]})
+        return JSONResponse({"config": notifier.mask_notification_config(cfg), "logs": [dict(r) for r in logs]})
 
     async def api_notifications_put(request: Request) -> Response:
         if err := _guard_api(request):
             return err
-        body = await request.json()
+        body = await _read_json_object(request)
         try:
             saved = notifier.save_notification_config(database, body)
-        except Exception as exc:
+        except (ValueError, TypeError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
-        return JSONResponse({"config": saved})
+        return JSONResponse({"config": notifier.mask_notification_config(saved)})
 
     async def api_notifications_test(request: Request) -> Response:
         if err := _guard_api(request):
             return err
-        body = await request.json()
+        body = await _read_json_object(request)
         channel = body.get("channel")
         channel_id = body.get("channel_id")
-        cfg = body.get("config") or notifier.load_notification_config(database)
+        stored_cfg = notifier.load_notification_config(database)
+        # The UI never sees stored secrets, so fill the blanks in an unsaved config from storage.
+        cfg = notifier.merge_stored_secrets(body["config"], stored_cfg) if isinstance(body.get("config"), dict) else stored_cfg
         settings = get_app_settings(database)
         res = await asyncio.to_thread(
             notifier.send_test_notification,
@@ -2218,7 +2386,7 @@ def create_app(db: Database | None = None) -> Starlette:
     async def api_archive_twitter_ids_post(request: Request) -> Response:
         if err := _guard_sync_or_admin(request):
             return err
-        body = await request.json()
+        body = await _read_json_object(request)
         add_ids = body.get("add") if isinstance(body.get("add"), list) else []
         remove_ids = body.get("remove") if isinstance(body.get("remove"), list) else []
         source = str(body.get("source", "browser")).strip() or "browser"
@@ -2289,7 +2457,7 @@ def create_app(db: Database | None = None) -> Starlette:
         req_pid: int | None = None
         subdir = ""
         try:
-            body = await request.json()
+            body = await _read_json_object(request)
             if isinstance(body, dict):
                 raw_pid = body.get("profile_id")
                 if raw_pid is not None and str(raw_pid).strip().isdigit() and int(str(raw_pid).strip()) > 0:
@@ -2327,7 +2495,7 @@ def create_app(db: Database | None = None) -> Starlette:
                 raw_bytes = await upload.read()
                 content = raw_bytes.decode("utf-8", errors="replace")
             else:
-                body = await request.json()
+                body = await _read_json_object(request)
                 raw_pid = str(body.get("profile_id", "") or "").strip()
                 if raw_pid.isdigit() and int(raw_pid) > 0:
                     req_pid = int(raw_pid)
@@ -2434,7 +2602,38 @@ def create_app(db: Database | None = None) -> Starlette:
         Mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static"),
     ]
 
-    app = Starlette(routes=routes, lifespan=lifespan)
+    async def _bad_request_handler(_request: Request, exc: Exception) -> Response:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def _server_error_handler(_request: Request, _exc: Exception) -> Response:
+        # The exception is re-raised by Starlette afterwards, so uvicorn still logs the traceback.
+        return JSONResponse({"error": "服务器内部错误，请查看容器日志"}, status_code=500)
+
+    app = Starlette(
+        routes=routes,
+        lifespan=lifespan,
+        exception_handlers={BadRequestError: _bad_request_handler, Exception: _server_error_handler},
+    )
+
+    if is_auth_disabled():
+        startup_hosts = _allowed_hosts_from_env()
+        logging.warning(
+            "WEB_AUTH_DISABLED=true: the web UI has no login. Only expose it on a trusted network. %s",
+            f"Allowed Host headers: {', '.join(startup_hosts)}" if startup_hosts is not None
+            else "Requests whose Host is a public domain are rejected (set ALLOWED_HOSTS to allow one).",
+        )
+
+    @app.middleware("http")
+    async def check_host(request: Request, call_next):
+        # Blocks DNS rebinding: a hostile page that rebinds its own domain to this server
+        # still sends that domain in Host.
+        host_header = request.headers.get("host", "")
+        if not _host_is_allowed(host_header, _allowed_hosts_from_env(), is_auth_disabled()):
+            return PlainTextResponse(
+                f"Host {host_header!r} is not allowed. Add it to the ALLOWED_HOSTS environment variable.",
+                status_code=400,
+            )
+        return await call_next(request)
 
     @app.middleware("http")
     async def log_requests(request: Request, call_next):

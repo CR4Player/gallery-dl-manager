@@ -13,7 +13,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable
 
 from app.db import Database, utc_now_iso
 
@@ -196,8 +196,84 @@ def validate_notification_config(cfg: dict[str, Any]) -> None:
                 raise ValueError(f"通知渠道「{ch.get('name')}」的 {field} 必须是 http:// 或 https:// 开头的完整地址")
 
 
+# Fields the API never returns. Feishu and generic webhook URLs carry the access token in the URL.
+CHANNEL_SECRET_FIELDS: dict[str, tuple[str, ...]] = {
+    "telegram": ("bot_token",),
+    "feishu": ("webhook_url", "secret"),
+    "bark": ("device_key",),
+    "webhook": ("url", "headers_json"),
+}
+
+
+def _secret_hint(field: str, value: str) -> str:
+    """Non-secret hint so the UI can show which endpoint is configured."""
+    if field in CHANNEL_URL_FIELDS.get("feishu", ()) + CHANNEL_URL_FIELDS.get("webhook", ()):
+        parts = urllib.parse.urlsplit(value)
+        if parts.scheme and parts.netloc:
+            return f"{parts.scheme}://{parts.netloc}/…"
+    return ""
+
+
+def mask_notification_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Copy of the config for API output: secret fields emptied, `secrets_set` lists what is stored."""
+    out = copy.deepcopy(cfg)
+    for ch in out.get("channels") or []:
+        sub = ch.get("config") or {}
+        secrets_set: list[str] = []
+        hints: dict[str, str] = {}
+        for field in CHANNEL_SECRET_FIELDS.get(ch.get("type", ""), ()):
+            val = str(sub.get(field) or "")
+            if field == "headers_json" and val.strip() in ("", "{}"):
+                sub[field] = ""
+                continue
+            if val:
+                secrets_set.append(field)
+                if hint := _secret_hint(field, val):
+                    hints[field] = hint
+            sub[field] = ""
+        ch["secrets_set"] = secrets_set
+        ch["secret_hints"] = hints
+    for ch_type in SUPPORTED_CHANNEL_TYPES:
+        legacy = out.get(ch_type)
+        if isinstance(legacy, dict):
+            for field in CHANNEL_SECRET_FIELDS.get(ch_type, ()):
+                if field in legacy:
+                    legacy[field] = ""
+    return out
+
+
+def merge_stored_secrets(incoming: dict[str, Any] | None, stored: dict[str, Any]) -> dict[str, Any]:
+    """Normalize `incoming` and fill empty secret fields from the stored channel with the same id and type.
+
+    A channel can list fields in `clear_secrets` to really empty them.
+    """
+    raw = incoming if isinstance(incoming, dict) else {}
+    clear_by_id: dict[str, set[str]] = {}
+    for entry in raw.get("channels") or []:
+        if isinstance(entry, dict) and entry.get("id") and isinstance(entry.get("clear_secrets"), list):
+            clear_by_id[str(entry["id"]).strip()] = {str(x) for x in entry["clear_secrets"]}
+    merged = normalize_notification_config(raw)
+    stored_by_id = {c["id"]: c for c in (stored.get("channels") or [])}
+    for ch in merged["channels"]:
+        prev = stored_by_id.get(ch["id"])
+        if prev is None or prev.get("type") != ch["type"]:
+            continue
+        clear = clear_by_id.get(ch["id"], set())
+        for field in CHANNEL_SECRET_FIELDS.get(ch["type"], ()):
+            value = str(ch["config"].get(field) or "").strip()
+            if value and not (field == "headers_json" and value == "{}"):
+                continue  # a new value was typed in
+            if field in clear:
+                ch["config"][field] = CHANNEL_TYPE_DEFAULTS[ch["type"]][field]
+            else:
+                ch["config"][field] = str((prev.get("config") or {}).get(field) or ch["config"].get(field) or "")
+    # Re-run normalization so the legacy top-level dicts mirror the merged channels.
+    return normalize_notification_config(merged)
+
+
 def save_notification_config(db: Database, cfg: dict[str, Any]) -> dict[str, Any]:
-    merged = normalize_notification_config(cfg)
+    """Save the config; empty secret fields keep their stored values (see merge_stored_secrets)."""
+    merged = merge_stored_secrets(cfg, load_notification_config(db))
     validate_notification_config(merged)
     db.set_setting("notification_config_json", json.dumps(merged, ensure_ascii=False))
     return merged
@@ -225,8 +301,13 @@ def _http_post_json(
     proxy_url: str = "",
     timeout: int = 12,
     secrets: list[str] | None = None,
+    success_check: Callable[[Any], bool] | None = None,
 ) -> tuple[bool, str]:
-    """POST JSON and return (ok, detail). Never raises; detail has URL and secrets redacted."""
+    """POST JSON and return (ok, detail). Never raises; detail has URL and secrets redacted.
+
+    `success_check` gets the parsed JSON body of a 2xx response (None if it is not JSON) and
+    decides success, for APIs that report errors inside an HTTP 200 (B-M9).
+    """
     redact = [url, *(secrets or [])]
     try:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -241,13 +322,34 @@ def _http_post_json(
             handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
         opener = urllib.request.build_opener(*handlers)
         with opener.open(req, timeout=timeout) as resp:
-            body = resp.read(512).decode("utf-8", errors="replace")
-            return 200 <= resp.status < 300, _redact_detail(f"HTTP {resp.status}: {body[:160]}", redact)
+            # Telegram echoes the whole message back, so read enough to parse it.
+            body = resp.read(65536).decode("utf-8", errors="replace")
+            ok = 200 <= resp.status < 300
+            if ok and success_check is not None:
+                try:
+                    parsed = json.loads(body)
+                except ValueError:
+                    parsed = None
+                ok = bool(success_check(parsed))
+            return ok, _redact_detail(f"HTTP {resp.status}: {body[:160]}", redact)
     except urllib.error.HTTPError as exc:
         body = exc.read(256).decode("utf-8", errors="replace")
         return False, _redact_detail(f"HTTP {exc.code}: {body[:160]}", redact)
     except Exception as exc:
         return False, _redact_detail(f"{type(exc).__name__}: {exc}", redact)
+
+
+def _telegram_ok(body: Any) -> bool:
+    return isinstance(body, dict) and body.get("ok") is True
+
+
+def _feishu_ok(body: Any) -> bool:
+    # Current bots answer {"code": 0, "msg": "success"}; older ones {"StatusCode": 0, ...}.
+    # Errors such as a bad signature or rate limiting come back as HTTP 200 with another code.
+    if not isinstance(body, dict):
+        return False
+    code = body.get("code", body.get("StatusCode"))
+    return code == 0 and not isinstance(code, bool)
 
 
 def _format_log_channel(item: dict[str, Any]) -> str:
@@ -286,6 +388,7 @@ def dispatch_channel(
             {"chat_id": chat_id, "text": f"{title}\n\n{message}", "disable_web_page_preview": True},
             proxy_url=proxy_url,
             secrets=[token],
+            success_check=_telegram_ok,
         )
 
     if ch_type == "feishu":
@@ -301,7 +404,9 @@ def dispatch_channel(
             ts = int(time.time())
             payload["timestamp"] = str(ts)
             payload["sign"] = compute_feishu_sign(secret, ts)
-        return _http_post_json(webhook_url, payload, proxy_url=proxy_url, secrets=[secret])
+        return _http_post_json(
+            webhook_url, payload, proxy_url=proxy_url, secrets=[secret], success_check=_feishu_ok
+        )
 
     if ch_type == "bark":
         server = str(ch_cfg.get("server_url", "https://api.day.app")).strip().rstrip("/")

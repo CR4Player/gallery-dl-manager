@@ -663,6 +663,51 @@ def extract_secret_values(conf: dict[str, Any], extra_secrets: list[str] | None 
     return sorted(secrets_found, key=len, reverse=True)
 
 
+MASKED_SECRET = "<已隐藏，保存时保持原值>"
+
+
+def _is_secret_key(key: str, parent_key: str) -> bool:
+    return key.lower() in SENSITIVE_KEYS or parent_key == "cookies"
+
+
+def mask_config_secrets(conf: dict[str, Any]) -> dict[str, Any]:
+    """Copy of the gallery-dl config with secret values (SENSITIVE_KEYS and cookies) replaced by MASKED_SECRET."""
+
+    def walk(node: Any, parent_key: str = "") -> Any:
+        if isinstance(node, dict):
+            out: dict[str, Any] = {}
+            for k, v in node.items():
+                if _is_secret_key(str(k), parent_key) and isinstance(v, (str, int)) and not isinstance(v, bool) and str(v) != "":
+                    out[k] = MASKED_SECRET
+                else:
+                    out[k] = walk(v, str(k).lower())
+            return out
+        if isinstance(node, list):
+            return [walk(item, parent_key) for item in node]
+        return node
+
+    return walk(conf)
+
+
+def restore_masked_secrets(new_conf: dict[str, Any], current_conf: dict[str, Any]) -> dict[str, Any]:
+    """Replace MASKED_SECRET placeholders in `new_conf` with the value at the same path in `current_conf`."""
+
+    def walk(node: Any, cur: Any, path: str) -> Any:
+        if isinstance(node, dict):
+            cur_d = cur if isinstance(cur, dict) else {}
+            return {k: walk(v, cur_d.get(k), f"{path}.{k}" if path else str(k)) for k, v in node.items()}
+        if isinstance(node, list):
+            cur_l = cur if isinstance(cur, list) else []
+            return [walk(v, cur_l[i] if i < len(cur_l) else None, f"{path}[{i}]") for i, v in enumerate(node)]
+        if node == MASKED_SECRET:
+            if cur is None or cur == MASKED_SECRET or isinstance(cur, (dict, list)):
+                raise ValueError(f"{path} 是隐藏占位符，但当前配置里没有对应的原值，请填写实际值")
+            return cur
+        return node
+
+    return walk(new_conf, current_conf, "")
+
+
 def redact_text(text: str, secret_values: list[str]) -> str:
     out = text
     for s in secret_values:

@@ -18,7 +18,7 @@ const CHANNEL_PROVIDERS = {
     desc: "通过 Bot API 推送到私聊或群组",
     defaults: { bot_token: "", chat_id: "", api_base: "https://api.telegram.org" },
     fields: [
-      { prop: "bot_token", label: "Bot Token", secret: true, placeholder: "123456:ABC-DEF..." },
+      { prop: "bot_token", label: "Bot Token", secret: true, writeOnly: true, placeholder: "123456:ABC-DEF..." },
       { prop: "chat_id", label: "Chat ID", placeholder: "-1001234567890" },
       { prop: "api_base", label: "API Base URL", placeholder: "https://api.telegram.org", tooltip: "自建反代地址时填写，默认使用官方 API" },
     ],
@@ -28,8 +28,8 @@ const CHANNEL_PROVIDERS = {
     desc: "群自定义机器人 Webhook（支持签名校验）",
     defaults: { webhook_url: "", secret: "" },
     fields: [
-      { prop: "webhook_url", label: "Webhook URL", placeholder: "https://open.feishu.cn/open-apis/bot/v2/hook/..." },
-      { prop: "secret", label: "签名校验密钥（可选）", secret: true },
+      { prop: "webhook_url", label: "Webhook URL", writeOnly: true, placeholder: "https://open.feishu.cn/open-apis/bot/v2/hook/..." },
+      { prop: "secret", label: "签名校验密钥（可选）", secret: true, writeOnly: true },
     ],
   },
   bark: {
@@ -38,7 +38,7 @@ const CHANNEL_PROVIDERS = {
     defaults: { server_url: "https://api.day.app", device_key: "", group: "gallery-dl" },
     fields: [
       { prop: "server_url", label: "服务器地址", placeholder: "https://api.day.app" },
-      { prop: "device_key", label: "Device Key", secret: true },
+      { prop: "device_key", label: "Device Key", secret: true, writeOnly: true },
       { prop: "group", label: "分组标签", placeholder: "gallery-dl" },
     ],
   },
@@ -47,8 +47,8 @@ const CHANNEL_PROVIDERS = {
     desc: "向任意 HTTP 端点 POST JSON 告警载荷",
     defaults: { url: "", headers_json: "{}" },
     fields: [
-      { prop: "url", label: "目标 URL", placeholder: "https://your-webhook.example/hook" },
-      { prop: "headers_json", label: "自定义 Headers (JSON)", placeholder: '{"Authorization": "Bearer ..."}' },
+      { prop: "url", label: "目标 URL", writeOnly: true, placeholder: "https://your-webhook.example/hook" },
+      { prop: "headers_json", label: "自定义 Headers (JSON)", writeOnly: true, placeholder: '{"Authorization": "Bearer ..."}' },
     ],
   },
 };
@@ -403,6 +403,11 @@ async function renderNotificationsTab(root, isStale = () => false) {
     name: String(c?.name || CHANNEL_PROVIDERS[c?.type]?.label || "通知渠道"),
     enabled: Boolean(c?.enabled ?? true),
     config: { ...(CHANNEL_PROVIDERS[c?.type]?.defaults || {}), ...(c?.config || {}) },
+    // The API never returns stored secrets (F-M1): it lists which ones are set, and an empty
+    // field on save keeps the stored value. clearSecrets asks the server to really empty a field.
+    secretsSet: new Set(Array.isArray(c?.secrets_set) ? c.secrets_set : []),
+    secretHints: { ...(c?.secret_hints || {}) },
+    clearSecrets: new Set(),
   });
 
   let channels = Array.isArray(cfg.channels) ? cfg.channels.map(cloneChannel) : [];
@@ -420,6 +425,7 @@ async function renderNotificationsTab(root, isStale = () => false) {
         name: String(c.name || "").trim() || CHANNEL_PROVIDERS[c.type]?.label || c.type,
         enabled: Boolean(c.enabled),
         config: { ...c.config },
+        clear_secrets: [...c.clearSecrets],
       })),
     };
   }
@@ -566,16 +572,38 @@ async function renderNotificationsTab(root, isStale = () => false) {
     });
 
     const configInputs = provider.fields.map((f, idx) => {
+      const stored = Boolean(f.writeOnly && ch.secretsSet.has(f.prop) && !ch.clearSecrets.has(f.prop));
+      const hintText = ch.secretHints[f.prop] ? `（${ch.secretHints[f.prop]}）` : "";
       const inp = el("input", {
         type: f.secret ? "password" : "text",
         value: ch.config[f.prop] || "",
-        placeholder: f.placeholder || "",
+        placeholder: stored ? `已设置${hintText}，留空保持不变` : f.placeholder || "",
+        autocomplete: f.writeOnly ? "off" : null,
         onInput: (e) => {
           ch.config[f.prop] = e.target.value;
         },
       });
+      let clearBtn = null;
+      if (stored) {
+        clearBtn = el(
+          "button",
+          {
+            type: "button",
+            class: "fl-btn subtle sm",
+            style: { alignSelf: "flex-start" },
+            onClick: () => {
+              ch.clearSecrets.add(f.prop);
+              ch.config[f.prop] = "";
+              inp.value = "";
+              inp.placeholder = `保存后清除已存的值${f.placeholder ? `，或填写新值：${f.placeholder}` : ""}`;
+              clearBtn.remove();
+            },
+          },
+          "清除已存的值"
+        );
+      }
       return {
-        node: field(f.label, inp, f.tooltip ? { tooltip: f.tooltip } : {}),
+        node: field(f.label, inp, { ...(f.tooltip ? { tooltip: f.tooltip } : {}), extra: clearBtn }),
         inp,
         focusTarget: idx === 0,
       };

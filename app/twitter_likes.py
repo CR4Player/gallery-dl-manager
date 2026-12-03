@@ -26,12 +26,14 @@ from app.site_profiles import (
 
 SYNC_TOKEN_SETTING_KEY = "twitter_sync_token"
 
-TWEET_ID_RE = re.compile(r"^\d{5,25}$")
-ARCHIVE_TWITTER_RE = re.compile(r"^twitter[_-]?(\d{10,25})(?:_|$)")
-DISK_TWEET_ID_RE = re.compile(r"(?<!\d)(\d{15,20})(?!\d)")
+# [0-9], not \d: \d also matches full-width and other Unicode digits, and such an ID breaks the
+# ASCII-only ETag computation for the whole profile (B-M10).
+TWEET_ID_RE = re.compile(r"^[0-9]{5,25}$")
+ARCHIVE_TWITTER_RE = re.compile(r"^twitter[_-]?([0-9]{10,25})(?:_|$)")
+DISK_TWEET_ID_RE = re.compile(r"(?<![0-9])([0-9]{15,20})(?![0-9])")
 LIKE_JS_PREFIX_RE = re.compile(r"^\s*window\.YTD\.[^=]*=\s*", re.IGNORECASE)
-STATUS_URL_RE = re.compile(r"/status/(\d{5,25})")
-JSON_TWEET_ID_RE = re.compile(r'"tweetId"\s*:\s*"(\d{5,25})"')
+STATUS_URL_RE = re.compile(r"/status/([0-9]{5,25})")
+JSON_TWEET_ID_RE = re.compile(r'"tweetId"\s*:\s*"([0-9]{5,25})"')
 
 
 def get_archive_sqlite_path() -> Path:
@@ -254,7 +256,7 @@ def parse_like_js_content(text: str) -> set[str]:
         ids.add(m.group(1))
     for ln in text.splitlines():
         tok = ln.strip()
-        if re.fullmatch(r"\d{10,25}", tok):
+        if re.fullmatch(r"[0-9]{10,25}", tok):
             ids.add(tok)
     return ids
 
@@ -317,7 +319,9 @@ def _compute_etag(sorted_ids: list[str], scope_ids: list[int] | None = None) -> 
     if scope_ids is not None:
         h.update(("scope:" + ",".join(str(x) for x in scope_ids) + "\n").encode("ascii"))
     for tid in sorted_ids:
-        h.update(tid.encode("ascii"))
+        # utf-8 gives the same bytes for ASCII IDs; it only stops a non-ASCII row stored before
+        # the B-M10 fix from making the endpoint fail with 500.
+        h.update(tid.encode("utf-8"))
         h.update(b"\n")
     return h.hexdigest()[:16]
 

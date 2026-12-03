@@ -662,11 +662,13 @@ class TaskManager:
             if simulate:
                 cmd.append("--simulate")
             extra_raw = str(opts.get("extra_args", "") or "").strip()
+            extra_args_error = ""
             if extra_raw:
                 try:
                     cmd.extend(shlex.split(extra_raw))
-                except ValueError:
-                    pass
+                except ValueError as exc:
+                    # The API validates this on save; older rows may still hold bad quoting.
+                    extra_args_error = f"额外参数无法解析（{exc}），已忽略全部额外参数，请到任务设置里检查引号: {extra_raw}"
 
             real_urls = [u for u in urls if u and not u.startswith("file:")]
             input_file_name = str(opts.get("input_file", "") or "").strip()
@@ -772,6 +774,8 @@ class TaskManager:
                         )
 
             write_and_emit(f"[{datetime.now().astimezone():%F %T %Z}] ===== 开始执行 Run #{run_id}: {run['task_name']} =====")
+            if extra_args_error:
+                write_and_emit(f"[manager][error] {extra_args_error}")
             if tmp_archive_path is not None and extra_dedup_profiles:
                 extra_names = ", ".join(f"{p['site']}:{p['name']}" for p in extra_dedup_profiles)
                 write_and_emit(f"[archive] 已加载额外去重来源: {extra_names}（仅读取，新增记录写回 {Path(target_archive_path).name}）")

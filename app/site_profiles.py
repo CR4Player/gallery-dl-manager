@@ -374,8 +374,15 @@ def sync_legacy_site_to_default_profile(db: Database, site: str) -> dict[str, An
     existing = get_default_site_profile(db, clean_site)
 
     if not isinstance(site_cfg, dict):
-        if existing is not None:
-            delete_site_profile(db, existing["id"], sync_legacy=False)
+        # B-M8: the site is gone from the raw JSON (edited out, or an older snapshot restored).
+        # Keep the profile row so its liked-tweet history and icon survive; only empty its
+        # extractor config so it matches the raw JSON. Re-adding the site fills it again.
+        if existing is not None and existing.get("config"):
+            with db.session() as conn:
+                conn.execute(
+                    "UPDATE site_profiles SET config_json = '{}', updated_at = ? WHERE id = ?",
+                    (utc_now_iso(), existing["id"]),
+                )
         return None
 
     pp_cfg = pp_cfgs.get(
@@ -431,10 +438,11 @@ def sync_all_legacy_sites_to_profiles(db: Database) -> None:
     legacy_sites = {str(k).strip().lower() for k, v in extractor.items() if isinstance(v, dict) and str(k).strip()}
     for s in sorted(legacy_sites):
         sync_legacy_site_to_default_profile(db, s)
-    # Remove default profiles whose site disappeared from raw JSON if it was the sole profile
+    # Default profiles whose site disappeared from the raw JSON are kept with an empty config
+    # instead of being deleted (B-M8): deleting also dropped twitter_profile_liked_ids.
     for prof in list_site_profiles(db):
         if prof["is_default"] and prof["site"] not in legacy_sites:
-            delete_site_profile(db, prof["id"], sync_legacy=False)
+            sync_legacy_site_to_default_profile(db, prof["site"])
 
 
 def create_site_profile(
