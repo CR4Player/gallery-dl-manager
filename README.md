@@ -32,6 +32,18 @@ docker compose logs gallery-dl-manager
 
 访问 `http://<NAS-IP>:8766/setup` 完成管理员密码设置。
 
+## 可选环境变量
+
+| 变量 | 默认值 | 作用 |
+|---|---:|---|
+| `ALLOWED_HOSTS` | 空 | 限制请求的 Host，多个主机名用逗号分隔，支持 `*.example.org` 和 `*`。登录关闭时，未设置该变量只允许本地主机名和常见局域网域名。 |
+| `TRUSTED_PROXIES` | 空 | 可信反向代理的 IP 或 CIDR 列表，用逗号分隔。只有请求来自这些地址时，登录和初始化限流才使用代理转发的客户端 IP。 |
+| `SUBPROCESS_IDLE_TIMEOUT` | `600` 秒 | gallery-dl 子进程无输出的最长时间。设置为 `0` 可关闭空闲超时。 |
+| `SUBPROCESS_MAX_DURATION` | `21600` 秒 | 单次 gallery-dl 子进程允许运行的最长时间。 |
+| `WEB_GRACEFUL_SHUTDOWN_TIMEOUT` | `3` 秒 | Web 服务等待长连接关闭后进入应用清理的时间。Compose 当前保留 20 秒容器停止宽限期。 |
+
+通过反向代理访问时，将代理地址填入 `TRUSTED_PROXIES`，并在需要限制域名时设置 `ALLOWED_HOSTS`。设置 `WEB_AUTH_DISABLED=true` 会关闭网页登录，应将 `WEB_BIND_IP` 设为 `127.0.0.1` 并通过可信网络访问。
+
 ## 常用运维
 
 - 更新到最新构建与最新上游 `gallery-dl`：
