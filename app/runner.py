@@ -230,6 +230,16 @@ def classify_run_result(
     return "failed", "runtime_error", last_err or f"gallery-dl 异常退出 (exit={exit_code})"
 
 
+def _minutes_to_check(previous_minute: datetime | None, current_minute: datetime) -> list[datetime]:
+    """Return each newly elapsed minute, including the current minute."""
+    minute = previous_minute or current_minute - timedelta(minutes=1)
+    minutes = []
+    while minute < current_minute:
+        minute += timedelta(minutes=1)
+        minutes.append(minute)
+    return minutes
+
+
 class TaskManager:
     """Coordinates cron scheduling, run queueing, subprocess execution, and SSE streaming."""
 
@@ -324,7 +334,7 @@ class TaskManager:
 
     async def start(self) -> None:
         self._stop_event.clear()
-        recovered, preserved = recover_merged_archive_deltas(get_data_dir())
+        recovered, preserved = await asyncio.to_thread(recover_merged_archive_deltas, get_data_dir())
         if recovered:
             logging.info("Recovered %s interrupted archive deltas", recovered)
         if preserved:
@@ -341,7 +351,7 @@ class TaskManager:
 
         # Cleanup old logs on startup
         try:
-            self._cleanup_old_logs(int(settings["log_retention_days"]))
+            await asyncio.to_thread(self._cleanup_old_history, int(settings["log_retention_days"]))
         except Exception as exc:
             logging.warning(f"Failed to cleanup old logs on startup: {exc}")
 
@@ -657,7 +667,9 @@ class TaskManager:
                     Path(resolve_archive_path(resolve_profile_archive_name(p), get_data_dir()))
                     for p in extra_dedup_profiles
                 ]
-                merged_pre_entries = prepare_merged_archive(Path(target_archive_path), extra_paths, tmp_archive_path)
+                merged_pre_entries = await asyncio.to_thread(
+                    prepare_merged_archive, Path(target_archive_path), extra_paths, tmp_archive_path
+                )
                 effective_archive_path = str(tmp_archive_path)
 
             runtime_conf = synthesize_runtime_config(
@@ -710,9 +722,11 @@ class TaskManager:
                     if not inp_path.is_file():
                         input_error = f"输入文件不存在: {inp_path}"
                     else:
+                        input_text = await asyncio.to_thread(
+                            inp_path.read_text, encoding="utf-8", errors="replace"
+                        )
                         file_lines = [
-                            ln.strip()
-                            for ln in inp_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                            ln.strip() for ln in input_text.splitlines()
                             if ln.strip() and not ln.strip().startswith("#")
                         ]
                         url_cnt = len(file_lines)
@@ -766,7 +780,7 @@ class TaskManager:
             last_sse_stats_ts = 0.0
             last_db_flush_ts = 0.0
 
-            def flush_progress(force_sse: bool = False, force_db: bool = False) -> None:
+            def flush_progress(force_sse: bool = False) -> None:
                 nonlocal last_sse_stats_ts, last_db_flush_ts
                 now_m = time.monotonic()
                 dur = round(now_m - t0, 1)
@@ -791,7 +805,7 @@ class TaskManager:
                         },
                     )
 
-                if force_db or (now_m - last_db_flush_ts >= 2.0):
+                if now_m - last_db_flush_ts >= 2.0:
                     last_db_flush_ts = now_m
                     with self.db.session() as c_prog:
                         c_prog.execute(
@@ -882,7 +896,7 @@ class TaskManager:
                             if kind == "downloaded_file":
                                 downloaded_files.append(parsed["path"])
                                 self._emit_run_event(run_id, {"type": "file", "file_path": parsed["path"]})
-                                flush_progress(force_sse=True, force_db=True)
+                                flush_progress(force_sse=True)
                             elif kind == "skipped_file":
                                 skipped_count += 1
                                 flush_progress()
@@ -930,7 +944,8 @@ class TaskManager:
             if tmp_archive_path is not None and merged_pre_entries is not None:
                 archive_commit_attempted = True
                 try:
-                    added_entries = commit_merged_archive_delta(
+                    added_entries = await asyncio.to_thread(
+                        commit_merged_archive_delta,
                         tmp_archive_path,
                         Path(target_archive_path),
                         merged_pre_entries,
@@ -985,11 +1000,10 @@ class TaskManager:
                         run_id,
                     ),
                 )
-                for fpath in downloaded_files:
-                    conn.execute(
-                        "INSERT INTO run_files (run_id, file_path, status, created_at) VALUES (?, ?, 'downloaded', ?)",
-                        (run_id, fpath, finished_at),
-                    )
+                conn.executemany(
+                    "INSERT INTO run_files (run_id, file_path, status, created_at) VALUES (?, ?, 'downloaded', ?)",
+                    [(run_id, fpath, "downloaded", finished_at) for fpath in downloaded_files],
+                )
                 if run["task_id"] is not None:
                     if status == "success":
                         conn.execute(
@@ -1057,7 +1071,8 @@ class TaskManager:
                 ):
                     archive_commit_attempted = True
                     try:
-                        commit_merged_archive_delta(
+                        await asyncio.to_thread(
+                            commit_merged_archive_delta,
                             tmp_archive_path,
                             Path(target_archive_path),
                             merged_pre_entries,
@@ -1167,30 +1182,80 @@ class TaskManager:
             except Exception:
                 pass
 
+    def _cleanup_old_history(self, retention_days: int) -> dict[str, int]:
+        """Prune expired run history while preserving active runs and task pointers."""
+        retention = max(1, min(365, int(retention_days)))
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=retention)).isoformat(timespec="seconds")
+        self._cleanup_old_logs(retention)
+        with self.db.session() as conn:
+            conn.execute(
+                """
+                UPDATE tasks
+                SET last_run_id = (
+                    SELECT r.id FROM runs AS r
+                    WHERE r.task_id = tasks.id AND r.created_at >= ?
+                    ORDER BY r.id DESC LIMIT 1
+                )
+                WHERE last_run_id IN (
+                    SELECT id FROM runs WHERE created_at < ? AND status NOT IN ('running', 'queued')
+                )
+                """,
+                (cutoff, cutoff),
+            )
+            old_runs = conn.execute(
+                "DELETE FROM runs WHERE created_at < ? AND status NOT IN ('running', 'queued')", (cutoff,)
+            ).rowcount
+            old_notifications = conn.execute(
+                "DELETE FROM notification_logs WHERE created_at < ?", (cutoff,)
+            ).rowcount
+            conn.execute(
+                """
+                DELETE FROM alert_states
+                WHERE (alert_key LIKE 'run:%' AND NOT EXISTS (
+                    SELECT 1 FROM runs WHERE alert_states.alert_key = 'run:' || runs.id
+                ))
+                   OR (alert_key LIKE 'notif:%' AND NOT EXISTS (
+                    SELECT 1 FROM notification_logs
+                    WHERE alert_states.alert_key = 'notif:' || notification_logs.id
+                ))
+                """
+            )
+            old_alert_states = conn.execute("SELECT changes()").fetchone()[0]
+        return {
+            "runs": max(0, old_runs),
+            "notification_logs": max(0, old_notifications),
+            "alert_states": int(old_alert_states),
+        }
+
     async def _scheduler_loop(self) -> None:
         last_minute: datetime | None = None
         while not self._stop_event.is_set():
             now_local = datetime.now().astimezone()
             cur_minute = now_local.replace(second=0, microsecond=0)
             if cur_minute != last_minute:
-                last_minute = cur_minute
+                previous_minute = last_minute
                 settings = get_app_settings(self.db)
                 if not settings["scheduler_paused"]:
                     with self.db.session() as conn:
                         rows = conn.execute("SELECT id, cron_expr FROM tasks WHERE enabled = 1").fetchall()
-                    for row in rows:
-                        try:
-                            spec = cron_mod.parse_cron(row["cron_expr"])
-                            if cron_mod.matches(cur_minute, spec):
-                                self.enqueue_task(int(row["id"]), trigger_type="cron")
-                        except Exception as exc:
-                            print(f"[scheduler] invalid cron for task #{row['id']}: {exc}", flush=True)
+                    for minute in _minutes_to_check(previous_minute, cur_minute):
+                        for row in rows:
+                            try:
+                                spec = cron_mod.parse_cron(row["cron_expr"])
+                                if cron_mod.matches(minute, spec):
+                                    self.enqueue_task(int(row["id"]), trigger_type="cron")
+                            except Exception as exc:
+                                print(f"[scheduler] invalid cron for task #{row['id']}: {exc}", flush=True)
+                last_minute = cur_minute
 
                 # Daily log cleanup at 03:00 local time
                 if cur_minute.hour == 3 and cur_minute.minute == 0:
                     if not self._cleanup_done_today:
                         try:
-                            self._cleanup_old_logs(int(settings["log_retention_days"]))
+                            cleanup = await asyncio.to_thread(
+                                self._cleanup_old_history, int(settings["log_retention_days"])
+                            )
+                            logging.info("Pruned old history: %s", cleanup)
                             self._cleanup_done_today = True
                         except Exception as exc:
                             logging.warning(f"Failed to cleanup old logs: {exc}")

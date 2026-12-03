@@ -165,9 +165,11 @@ def read_twitter_ids_from_archive(archive_path: Path | None = None) -> set[str]:
     conn: sqlite3.Connection | None = None
     try:
         conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
-        rows = conn.execute("SELECT entry FROM archive WHERE entry LIKE 'twitter%'").fetchall()
-    except sqlite3.Error:
-        return set()
+        rows = conn.execute(
+            "SELECT entry FROM archive WHERE entry >= 'twitter' AND entry < 'twittes'"
+        ).fetchall()
+    except sqlite3.Error as exc:
+        raise RuntimeError(f"无法读取 Twitter archive 数据库 {path}: {exc}") from exc
     finally:
         if conn is not None:
             conn.close()

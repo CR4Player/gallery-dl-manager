@@ -59,6 +59,12 @@ class TwitterLikesTests(unittest.TestCase):
         ids = read_twitter_ids_from_archive(arch)
         self.assertEqual(ids, {"435898800909979648", "1890123456789012345"})
 
+    def test_read_archive_sqlite_surfaces_database_errors(self) -> None:
+        broken = self.root / "broken.sqlite3"
+        broken.write_text("not sqlite", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            read_twitter_ids_from_archive(broken)
+
     def test_scan_twitter_disk_dir(self) -> None:
         tw_sub = self.root / "dl" / "twitter" / "user_a"
         tw_sub.mkdir(parents=True)

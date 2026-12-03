@@ -1,13 +1,27 @@
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from app.db import Database
-from app.runner import TaskManager, classify_run_result, parse_gallery_dl_line, tail_log_lines
+from app.runner import TaskManager, _minutes_to_check, classify_run_result, parse_gallery_dl_line, tail_log_lines
 
 
 class RunnerParserTests(unittest.TestCase):
+    def test_scheduler_minutes_include_current_and_catch_up(self):
+        current = datetime(2026, 12, 4, 12, 5, tzinfo=timezone.utc)
+        self.assertEqual(
+            _minutes_to_check(datetime(2026, 12, 4, 12, 2, tzinfo=timezone.utc), current),
+            [
+                datetime(2026, 12, 4, 12, 3, tzinfo=timezone.utc),
+                datetime(2026, 12, 4, 12, 4, tzinfo=timezone.utc),
+                current,
+            ],
+        )
+        self.assertEqual(_minutes_to_check(None, current), [current])
+        self.assertEqual(_minutes_to_check(current, current), [])
+
     def test_parse_lines_distinguishes_downloaded_vs_skipped(self):
         dl = parse_gallery_dl_line("/gallery-dl/twitter/user/img.jpg", "/gallery-dl")
         self.assertEqual(dl["kind"], "downloaded_file")
@@ -76,6 +90,83 @@ class RunnerParserTests(unittest.TestCase):
             self.assertTrue(truncated)
             self.assertEqual(len(tail), 300)
             self.assertEqual(tail, lines[-300:])
+
+    def test_cleanup_old_history_preserves_active_runs_and_repairs_task_pointer(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = Database(root / "app.db")
+            db.init_schema()
+            now = datetime.now(timezone.utc)
+            old_time = (now - timedelta(days=3)).isoformat(timespec="seconds")
+            recent_time = (now - timedelta(hours=1)).isoformat(timespec="seconds")
+            task_created = now.isoformat(timespec="seconds")
+
+            with db.session() as conn:
+                conn.execute(
+                    "INSERT INTO tasks (name, urls_json, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                    ("retained task", "[]", task_created, task_created),
+                )
+                task_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                old_run_id = conn.execute(
+                    "INSERT INTO runs (task_id, task_name, trigger_type, urls_json, status, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (task_id, "retained task", "manual", "[]", "success", old_time),
+                ).lastrowid
+                recent_run_id = conn.execute(
+                    "INSERT INTO runs (task_id, task_name, trigger_type, urls_json, status, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (task_id, "retained task", "manual", "[]", "success", recent_time),
+                ).lastrowid
+                active_run_id = conn.execute(
+                    "INSERT INTO runs (task_id, task_name, trigger_type, urls_json, status, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (task_id, "retained task", "manual", "[]", "running", old_time),
+                ).lastrowid
+                conn.execute("UPDATE tasks SET last_run_id = ? WHERE id = ?", (old_run_id, task_id))
+                conn.execute(
+                    "INSERT INTO run_files (run_id, file_path, status, created_at) VALUES (?, ?, ?, ?)",
+                    (old_run_id, "old.jpg", "downloaded", old_time),
+                )
+                conn.execute(
+                    "INSERT INTO notification_logs (run_id, channel, status, created_at) VALUES (?, ?, ?, ?)",
+                    (old_run_id, "test", "failed", old_time),
+                )
+                notification_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                conn.executemany(
+                    "INSERT INTO alert_states (alert_key) VALUES (?)",
+                    [(f"run:{old_run_id}",), (f"run:{active_run_id}",), (f"notif:{notification_id}",), ("run:999999",)],
+                )
+
+            result = TaskManager(db)._cleanup_old_history(1)
+
+            with db.session() as conn:
+                remaining_runs = {row[0] for row in conn.execute("SELECT id FROM runs")}
+                task_pointer = conn.execute("SELECT last_run_id FROM tasks WHERE id = ?", (task_id,)).fetchone()[0]
+                remaining_files = conn.execute("SELECT COUNT(*) FROM run_files").fetchone()[0]
+                remaining_notifications = conn.execute("SELECT COUNT(*) FROM notification_logs").fetchone()[0]
+                remaining_alerts = {row[0] for row in conn.execute("SELECT alert_key FROM alert_states")}
+
+            self.assertEqual(result, {"runs": 1, "notification_logs": 1, "alert_states": 3})
+            self.assertEqual(remaining_runs, {recent_run_id, active_run_id})
+            self.assertEqual(task_pointer, recent_run_id)
+            self.assertEqual(remaining_files, 0)
+            self.assertEqual(remaining_notifications, 0)
+            self.assertEqual(remaining_alerts, {f"run:{active_run_id}"})
+
+    def test_run_history_indexes_are_migrated(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Database(Path(td) / "app.db")
+            db.init_schema()
+            with db.session() as conn:
+                indexes = {str(row[1]) for row in conn.execute("PRAGMA index_list(runs)")}
+                self.assertIn("idx_runs_task_id_desc", indexes)
+                self.assertIn("idx_runs_status", indexes)
+                self.assertNotIn("idx_runs_task_id", indexes)
+                plan = conn.execute(
+                    "EXPLAIN QUERY PLAN SELECT id FROM runs WHERE task_id = ? ORDER BY id DESC LIMIT 10",
+                    (1,),
+                ).fetchall()
+            self.assertTrue(any("idx_runs_task_id_desc" in str(row[3]) for row in plan))
 
 
 if __name__ == "__main__":

@@ -179,11 +179,20 @@ class AuthManager:
     def verify_session_cookie(self, token: str | None) -> bool:
         if is_auth_disabled():
             return True
-        if not token or "." not in token or not self.is_configured():
+        if not token or "." not in token:
             return False
         try:
             p_b64, sig_b64 = token.split(".", 1)
-            secret = (self.db.get_setting("auth_session_secret") or "").encode("utf-8")
+            with self.db.session() as conn:
+                settings = {
+                    str(row["key"]): str(row["value"])
+                    for row in conn.execute(
+                        "SELECT key, value FROM settings WHERE key IN ('auth_password_hash', 'auth_session_secret', 'auth_session_version')"
+                    )
+                }
+            if not settings.get("auth_password_hash"):
+                return False
+            secret = settings.get("auth_session_secret", "").encode("utf-8")
             expected_sig = hmac.new(secret, p_b64.encode("ascii"), hashlib.sha256).digest()
             actual_sig = _b64u_decode(sig_b64)
             if not hmac.compare_digest(expected_sig, actual_sig):
@@ -191,7 +200,7 @@ class AuthManager:
             data = json.loads(_b64u_decode(p_b64).decode("utf-8"))
             if int(data.get("exp", 0)) < int(time.time()):
                 return False
-            cur_v = int(self.db.get_setting("auth_session_version", "1") or "1")
+            cur_v = int(settings.get("auth_session_version", "1") or "1")
             if int(data.get("v", -1)) != cur_v:
                 return False
             return True

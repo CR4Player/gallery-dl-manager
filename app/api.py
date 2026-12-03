@@ -512,7 +512,7 @@ def create_app(db: Database | None = None) -> Starlette:
             "scheduler_paused": settings["scheduler_paused"],
             "running_count": running,
             "queued_count": queued,
-            "versions": get_versions(),
+            "versions": await asyncio.to_thread(get_versions),
         }
         _health_cache["data"] = result
         _health_cache["expires_at"] = now + 5.0
@@ -722,7 +722,7 @@ def create_app(db: Database | None = None) -> Starlette:
                 },
                 "recent_runs": [_run_with_live(r) for r in recent_rows],
                 "recent_alerts": [_run_with_live(r) for r in alert_rows],
-                "versions": get_versions(),
+                "versions": await asyncio.to_thread(get_versions),
             }
         )
 
@@ -839,7 +839,7 @@ def create_app(db: Database | None = None) -> Starlette:
             {k for k in ((conf.get("extractor") or {}).keys() if isinstance(conf.get("extractor"), dict) else [])}
             | {p["site"] for p in profiles}
         )
-        recent_map = insights.fetch_tasks_recent_statuses(database, limit_per_task=10)
+        recent_map = await asyncio.to_thread(insights.fetch_tasks_recent_statuses, database, limit_per_task=10)
         with database.session() as conn:
             rows = conn.execute("SELECT * FROM tasks ORDER BY id ASC").fetchall()
         tasks_out = []
@@ -2160,9 +2160,12 @@ def create_app(db: Database | None = None) -> Starlette:
     async def api_sites_health(request: Request) -> Response:
         if err := _guard_api(request):
             return err
-        settings = get_app_settings(database)
-        conf = load_global_config(database)
-        return JSONResponse({"sites": insights.compute_sites_health(database, conf, settings)})
+        def compute_health() -> list[dict[str, Any]]:
+            settings = get_app_settings(database)
+            conf = load_global_config(database)
+            return insights.compute_sites_health(database, conf, settings)
+
+        return JSONResponse({"sites": await asyncio.to_thread(compute_health)})
 
     async def api_extractors_list(request: Request) -> Response:
         if err := _guard_api(request):

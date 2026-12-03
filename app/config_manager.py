@@ -357,8 +357,7 @@ def _normalize_site_pp_cfg(raw: Any, enabled_default: bool = False) -> dict[str,
     }
 
 
-def get_postprocess_site_configs(db: Database, default_sites: list[str] | None = None) -> dict[str, dict[str, Any]]:
-    raw = db.get_setting("postprocess_site_configs")
+def _parse_postprocess_site_configs(raw: str | None, default_sites: list[str] | None = None) -> dict[str, dict[str, Any]]:
     parsed: dict[str, Any] = {}
     if raw:
         try:
@@ -377,6 +376,10 @@ def get_postprocess_site_configs(db: Database, default_sites: list[str] | None =
         for s in sites_list:
             out[s] = _normalize_site_pp_cfg({}, enabled_default=True)
     return out
+
+
+def get_postprocess_site_configs(db: Database, default_sites: list[str] | None = None) -> dict[str, dict[str, Any]]:
+    return _parse_postprocess_site_configs(db.get_setting("postprocess_site_configs"), default_sites)
 
 
 def save_postprocess_site_configs(db: Database, configs: dict[str, dict[str, Any]]) -> None:
@@ -459,22 +462,25 @@ def delete_site_icon_file(filename: str) -> None:
 
 def get_app_settings(db: Database) -> dict[str, Any]:
     result = dict(DEFAULT_GLOBAL_SETTINGS)
-    proxy = db.get_setting("global_proxy")
+    with db.session() as conn:
+        stored = {str(row["key"]): str(row["value"]) for row in conn.execute("SELECT key, value FROM settings")}
+
+    proxy = stored.get("global_proxy")
     if proxy is not None:
         result["global_proxy"] = proxy
-    conc = db.get_setting("max_concurrency")
+    conc = stored.get("max_concurrency")
     if conc is not None:
         try:
             result["max_concurrency"] = max(1, min(3, int(conc)))
         except ValueError:
             pass
-    ret = db.get_setting("log_retention_days")
+    ret = stored.get("log_retention_days")
     if ret is not None:
         try:
             result["log_retention_days"] = max(1, min(365, int(ret)))
         except ValueError:
             pass
-    sites_raw = db.get_setting("postprocess_default_sites")
+    sites_raw = stored.get("postprocess_default_sites")
     if sites_raw is not None:
         try:
             parsed = json.loads(sites_raw)
@@ -482,10 +488,10 @@ def get_app_settings(db: Database) -> dict[str, Any]:
                 result["postprocess_default_sites"] = [str(x).strip() for x in parsed if str(x).strip()]
         except json.JSONDecodeError:
             pass
-    site_cfgs = get_postprocess_site_configs(db, result["postprocess_default_sites"])
+    site_cfgs = _parse_postprocess_site_configs(stored.get("postprocess_site_configs"), result["postprocess_default_sites"])
     result["postprocess_site_configs"] = site_cfgs
     result["postprocess_default_sites"] = sorted([k for k, v in site_cfgs.items() if v.get("enabled")])
-    paused = db.get_setting("scheduler_paused")
+    paused = stored.get("scheduler_paused")
     if paused is not None:
         result["scheduler_paused"] = paused == "1"
     return result

@@ -145,7 +145,8 @@ CREATE TABLE IF NOT EXISTS site_profiles (
 );
 
 CREATE INDEX IF NOT EXISTS idx_runs_created_at ON runs(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_runs_task_id ON runs(task_id);
+CREATE INDEX IF NOT EXISTS idx_runs_task_id_desc ON runs(task_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, id DESC);
 CREATE INDEX IF NOT EXISTS idx_run_files_run_id ON run_files(run_id);
 CREATE INDEX IF NOT EXISTS idx_notification_logs_created_at ON notification_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_twitter_liked_ids_source ON twitter_liked_ids(source);
@@ -161,7 +162,8 @@ class Database:
         self.db_path = Path(db_path) if db_path is not None else get_db_path()
 
     def connect(self) -> sqlite3.Connection:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.db_path.parent.is_dir():
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
@@ -209,6 +211,9 @@ class Database:
             run_cols = {r["name"] for r in conn.execute("PRAGMA table_info(runs)").fetchall()}
             if "adhoc_opts_json" not in run_cols:
                 conn.execute("ALTER TABLE runs ADD COLUMN adhoc_opts_json TEXT NOT NULL DEFAULT ''")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_task_id_desc ON runs(task_id, id DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, id DESC)")
+            conn.execute("DROP INDEX IF EXISTS idx_runs_task_id")
             now = utc_now_iso()
             # Mark stale running/queued runs from unexpected container exit as cancelled.
             conn.execute(
