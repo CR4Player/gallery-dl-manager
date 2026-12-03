@@ -1037,10 +1037,33 @@ def create_app(db: Database | None = None) -> Starlette:
         if err := _guard_api(request):
             return err
         task_id = int(request.path_params["task_id"])
+        cancelled_run_ids: list[int] = []
         with database.session() as conn:
-            cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
-            if cur.rowcount == 0:
+            task = conn.execute("SELECT id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if task is None:
                 return JSONResponse({"error": "任务不存在"}, status_code=404)
+            cancelled_run_ids = [
+                int(row["id"])
+                for row in conn.execute(
+                    "SELECT id FROM runs WHERE task_id = ? AND status = 'queued'",
+                    (task_id,),
+                ).fetchall()
+            ]
+            if cancelled_run_ids:
+                placeholders = ",".join("?" for _ in cancelled_run_ids)
+                conn.execute(
+                    f"""
+                    UPDATE runs
+                    SET status = 'cancelled', finished_at = ?, error_category = 'cancelled',
+                        error_summary = '所属任务已删除，排队运行已取消'
+                    WHERE id IN ({placeholders}) AND status = 'queued'
+                    """,
+                    [utc_now_iso(), *cancelled_run_ids],
+                )
+            cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+        for run_id in cancelled_run_ids:
+            manager._emit_run_event(run_id, {"type": "done", "status": "cancelled"})
+            manager.emit_global({"type": "run_finished", "run_id": run_id, "status": "cancelled"})
         manager.emit_global({"type": "tasks_changed"})
         return JSONResponse({"ok": True})
 
@@ -1101,6 +1124,7 @@ def create_app(db: Database | None = None) -> Starlette:
 
         placeholders = ",".join("?" for _ in task_ids)
         now = utc_now_iso()
+        cancelled_run_ids: list[int] = []
         with database.session() as conn:
             if action == "enable":
                 cur = conn.execute(
@@ -1113,10 +1137,31 @@ def create_app(db: Database | None = None) -> Starlette:
                     [now, *task_ids],
                 )
             else:
+                cancelled_run_ids = [
+                    int(row["id"])
+                    for row in conn.execute(
+                        f"SELECT id FROM runs WHERE task_id IN ({placeholders}) AND status = 'queued'",
+                        task_ids,
+                    ).fetchall()
+                ]
+                if cancelled_run_ids:
+                    run_placeholders = ",".join("?" for _ in cancelled_run_ids)
+                    conn.execute(
+                        f"""
+                        UPDATE runs
+                        SET status = 'cancelled', finished_at = ?, error_category = 'cancelled',
+                            error_summary = '所属任务已删除，排队运行已取消'
+                        WHERE id IN ({run_placeholders}) AND status = 'queued'
+                        """,
+                        [now, *cancelled_run_ids],
+                    )
                 cur = conn.execute(
                     f"DELETE FROM tasks WHERE id IN ({placeholders})",
                     task_ids,
                 )
+        for run_id in cancelled_run_ids:
+            manager._emit_run_event(run_id, {"type": "done", "status": "cancelled"})
+            manager.emit_global({"type": "run_finished", "run_id": run_id, "status": "cancelled"})
         if action == "enable":
             database.delete_setting("legacy_import_notice")
         manager.emit_global({"type": "tasks_changed"})

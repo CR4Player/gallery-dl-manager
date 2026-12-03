@@ -19,6 +19,7 @@ from app.config_manager import (
     get_site_icons_dir,
     load_global_config,
     prepare_merged_archive,
+    recover_merged_archive_deltas,
     read_archive_entries,
     resolve_archive_path,
     save_global_config,
@@ -145,17 +146,251 @@ class ApiAndRunnerFixesTests(unittest.TestCase):
 
     def test_stale_runtime_files_cleaned_on_start(self) -> None:
         """B-H2: temp configs (with cookies) left by a SIGKILLed container are removed at startup."""
-        stale = [".runtime-conf-3-ab.json", ".runtime-input-3-ab.txt", ".runtime-archive-3-ab.sqlite3",
-                 ".runtime-archive-3-ab.sqlite3-wal", ".probe-conf-cd.json"]
+        stale = [".runtime-conf-3-ab.json", ".runtime-input-3-ab.txt", ".probe-conf-cd.json"]
+        archive_delta = [".runtime-archive-3-ab.sqlite3", ".runtime-archive-3-ab.sqlite3-wal"]
         keep = ["archive.sqlite3", "notes.runtime-conf.json"]
-        for name in stale + keep:
+        for name in stale + archive_delta + keep:
             (self.data_dir / name).write_text("{}")
         mgr = TaskManager(self.db)
         self.assertEqual(mgr._cleanup_stale_runtime_files(), len(stale))
         for name in stale:
             self.assertFalse((self.data_dir / name).exists(), name)
+        for name in archive_delta:
+            self.assertTrue((self.data_dir / name).exists(), name)
         for name in keep:
             self.assertTrue((self.data_dir / name).exists(), name)
+
+    def test_archive_delta_recovery_is_idempotent(self) -> None:
+        target = self.data_dir / "archive.sqlite3"
+        temporary = self.data_dir / ".runtime-archive-12-a1b2.sqlite3"
+        conn = sqlite3.connect(target)
+        try:
+            conn.execute("CREATE TABLE archive (entry TEXT PRIMARY KEY) WITHOUT ROWID")
+            conn.execute("INSERT INTO archive (entry) VALUES ('twitter_existing_1')")
+            conn.commit()
+        finally:
+            conn.close()
+        baseline = prepare_merged_archive(target, [], temporary)
+        self.assertEqual(baseline, {"twitter_existing_1"})
+        conn = sqlite3.connect(temporary)
+        try:
+            conn.execute("INSERT INTO archive (entry) VALUES ('twitter_added_2')")
+            conn.commit()
+        finally:
+            conn.close()
+
+        self.assertEqual(recover_merged_archive_deltas(self.data_dir), (1, 0))
+        self.assertEqual(read_archive_entries(target), {"twitter_existing_1", "twitter_added_2"})
+        self.assertFalse(temporary.exists())
+        self.assertEqual(recover_merged_archive_deltas(self.data_dir), (0, 0))
+
+    def test_archive_delta_is_preserved_when_target_write_fails(self) -> None:
+        target = self.data_dir / "broken.sqlite3"
+        temporary = self.data_dir / ".runtime-archive-13-a1b2.sqlite3"
+        prepare_merged_archive(target, [], temporary)
+        conn = sqlite3.connect(temporary)
+        try:
+            conn.execute("INSERT INTO archive (entry) VALUES ('twitter_added_3')")
+            conn.commit()
+        finally:
+            conn.close()
+        target.write_text("not a sqlite database", encoding="utf-8")
+
+        original_connect = sqlite3.connect
+
+        def fail_target_connection(database, *args, **kwargs):
+            if str(database) == str(target):
+                raise sqlite3.OperationalError("injected target write failure")
+            return original_connect(database, *args, **kwargs)
+
+        with patch("app.config_manager.sqlite3.connect", side_effect=fail_target_connection):
+            with self.assertRaises(sqlite3.OperationalError):
+                commit_merged_archive_delta(temporary, target)
+        self.assertTrue(temporary.exists())
+
+    def test_prepare_archive_refuses_to_replace_existing_delta(self) -> None:
+        temporary = self.data_dir / ".runtime-archive-14-a1b2.sqlite3"
+        temporary.write_bytes(b"keep for recovery")
+
+        with self.assertRaises(FileExistsError):
+            prepare_merged_archive(self.data_dir / "archive.sqlite3", [], temporary)
+        self.assertEqual(temporary.read_bytes(), b"keep for recovery")
+
+    def test_recovery_preserves_legacy_delta_without_metadata(self) -> None:
+        temporary = self.data_dir / ".runtime-archive-15-a1b2.sqlite3"
+        conn = sqlite3.connect(temporary)
+        try:
+            conn.execute("CREATE TABLE archive (entry TEXT PRIMARY KEY) WITHOUT ROWID")
+            conn.execute("INSERT INTO archive (entry) VALUES ('twitter_added_4')")
+            conn.commit()
+        finally:
+            conn.close()
+
+        recovered, preserved = recover_merged_archive_deltas(self.data_dir)
+        self.assertEqual((recovered, preserved), (0, 1))
+        self.assertTrue(temporary.exists())
+
+    @unittest.skipUnless(create_app is not None, "starlette not installed")
+    def test_deleting_task_cancels_its_queued_runs(self) -> None:
+        app = create_app(self.db)
+        now = utc_now_iso()
+        with self.db.session() as conn:
+            task_id = int(
+                conn.execute(
+                    "INSERT INTO tasks (name, urls_json, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                    ("queued task", '["https://x.com/a"]', now, now),
+                ).lastrowid
+            )
+            run_id = int(
+                conn.execute(
+                    """
+                    INSERT INTO runs (task_id, task_name, trigger_type, urls_json, status, created_at)
+                    VALUES (?, 'queued task', 'manual', '["https://x.com/a"]', 'queued', ?)
+                    """,
+                    (task_id, now),
+                ).lastrowid
+            )
+
+        status, _, _ = asyncio.run(asgi_request(app, "DELETE", f"/api/tasks/{task_id}"))
+        self.assertEqual(status, 200)
+        asyncio.run(TaskManager(self.db)._execute_run(run_id))
+        with self.db.session() as conn:
+            run = conn.execute("SELECT status, error_summary FROM runs WHERE id = ?", (run_id,)).fetchone()
+        self.assertEqual(run["status"], "cancelled")
+        self.assertIn("任务已删除", run["error_summary"])
+
+    def test_cancel_during_subprocess_creation_terminates_child(self) -> None:
+        mgr = TaskManager(self.db)
+        run_id = mgr.enqueue_adhoc(urls=["https://x.com/a"])
+        spawn_started = asyncio.Event()
+        finish_spawn = asyncio.Event()
+
+        class FakeProc:
+            pid = 99996
+            returncode = None
+
+            def __init__(self):
+                self.terminated = False
+
+            def terminate(self):
+                self.terminated = True
+                self.returncode = -15
+
+            def kill(self):
+                self.terminated = True
+                self.returncode = -9
+
+            async def wait(self):
+                return self.returncode
+
+        proc = FakeProc()
+
+        async def fake_exec(*_cmd, **_kwargs):
+            spawn_started.set()
+            await finish_spawn.wait()
+            return proc
+
+        async def scenario():
+            with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+                run_task = asyncio.create_task(mgr._execute_run(run_id))
+                await spawn_started.wait()
+                self.assertTrue(await mgr.cancel_run(run_id))
+                finish_spawn.set()
+                await run_task
+
+        asyncio.run(scenario())
+        self.assertTrue(proc.terminated)
+        self.assertNotIn(run_id, mgr.active_procs)
+        self.assertNotIn(run_id, mgr.cancelled_runs)
+        with self.db.session() as conn:
+            row = conn.execute("SELECT status FROM runs WHERE id = ?", (run_id,)).fetchone()
+        self.assertEqual(row["status"], "cancelled")
+
+    def test_unterminated_child_remains_tracked_after_run_finishes(self) -> None:
+        mgr = TaskManager(self.db)
+        run_id = mgr.enqueue_adhoc(urls=["https://x.com/a"])
+        spawn_started = asyncio.Event()
+        finish_spawn = asyncio.Event()
+
+        class FakeProc:
+            pid = 99994
+            returncode = None
+            stdout = None
+
+        proc = FakeProc()
+
+        async def fake_exec(*_cmd, **_kwargs):
+            spawn_started.set()
+            await finish_spawn.wait()
+            return proc
+
+        async def termination_stalls(_proc):
+            return False
+
+        async def scenario():
+            with (
+                patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
+                patch("app.runner._terminate_subprocess", side_effect=termination_stalls),
+            ):
+                run_task = asyncio.create_task(mgr._execute_run(run_id))
+                await spawn_started.wait()
+                self.assertTrue(await mgr.cancel_run(run_id))
+                finish_spawn.set()
+                await run_task
+
+        asyncio.run(scenario())
+        self.assertIs(mgr.active_procs.get(run_id), proc)
+        with self.db.session() as conn:
+            row = conn.execute("SELECT status FROM runs WHERE id = ?", (run_id,)).fetchone()
+        self.assertEqual(row["status"], "cancelled")
+
+    def test_worker_cancellation_terminates_child_and_records_cancelled(self) -> None:
+        mgr = TaskManager(self.db)
+        run_id = mgr.enqueue_adhoc(urls=["https://x.com/a"])
+        output_reading = asyncio.Event()
+
+        class HangingStdout:
+            async def readuntil(self, _separator=b"\n"):
+                output_reading.set()
+                await asyncio.Future()
+
+        class FakeProc:
+            pid = 99995
+            returncode = None
+
+            def __init__(self):
+                self.stdout = HangingStdout()
+                self.terminated = False
+
+            def terminate(self):
+                self.terminated = True
+                self.returncode = -15
+
+            def kill(self):
+                self.terminated = True
+                self.returncode = -9
+
+            async def wait(self):
+                return self.returncode
+
+        proc = FakeProc()
+
+        async def fake_exec(*_cmd, **_kwargs):
+            return proc
+
+        async def scenario():
+            with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+                run_task = asyncio.create_task(mgr._execute_run(run_id))
+                await output_reading.wait()
+                run_task.cancel()
+                await run_task
+
+        asyncio.run(scenario())
+        self.assertTrue(proc.terminated)
+        self.assertNotIn(run_id, mgr.active_procs)
+        with self.db.session() as conn:
+            row = conn.execute("SELECT status FROM runs WHERE id = ?", (run_id,)).fetchone()
+        self.assertEqual(row["status"], "cancelled")
 
     def test_combined_urls_and_input_file_effective_and_execution(self) -> None:
         save_input_file("batch.txt", "https://x.com/user1/likes\nhttps://x.com/user2/likes\n")
@@ -198,6 +433,7 @@ class ApiAndRunnerFixesTests(unittest.TestCase):
             asyncio.run(mgr._execute_run(run_id))
 
         self.assertIn("-i", captured["cmd"])
+        self.assertNotIn("--", captured["cmd"])
         content = str(captured.get("input_content", ""))
         self.assertIn("https://x.com/user1/likes", content)
         self.assertIn("https://x.com/user2/likes", content)

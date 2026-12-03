@@ -27,6 +27,7 @@ from app.config_manager import (
     load_global_config,
     prepare_merged_archive,
     redact_text,
+    recover_merged_archive_deltas,
     resolve_archive_path,
     synthesize_runtime_config,
     validate_archive_name,
@@ -63,10 +64,10 @@ def _subprocess_max_duration() -> float:
         return 21600.0
 
 
-async def _terminate_subprocess(proc: asyncio.subprocess.Process) -> None:
+async def _terminate_subprocess(proc: asyncio.subprocess.Process) -> bool:
     """Terminate a running subprocess (and its POSIX process group) cleanly."""
     if proc.returncode is not None:
-        return
+        return True
     if os.name == "posix":
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
@@ -74,15 +75,15 @@ async def _terminate_subprocess(proc: asyncio.subprocess.Process) -> None:
             try:
                 proc.terminate()
             except ProcessLookupError:
-                return
+                return proc.returncode is not None
     else:
         try:
             proc.terminate()
         except ProcessLookupError:
-            return
+            return proc.returncode is not None
     try:
         await asyncio.wait_for(proc.wait(), timeout=4.0)
-        return
+        return proc.returncode is not None
     except asyncio.TimeoutError:
         pass
     if os.name == "posix":
@@ -92,16 +93,17 @@ async def _terminate_subprocess(proc: asyncio.subprocess.Process) -> None:
             try:
                 proc.kill()
             except ProcessLookupError:
-                return
+                return proc.returncode is not None
     else:
         try:
             proc.kill()
         except ProcessLookupError:
-            return
+            return proc.returncode is not None
     try:
         await asyncio.wait_for(proc.wait(), timeout=3.0)
     except asyncio.TimeoutError:
-        pass
+        return proc.returncode is not None
+    return proc.returncode is not None
 
 
 # StreamReader buffer limit for gallery-dl output (asyncio default is 64 KiB per line).
@@ -322,6 +324,11 @@ class TaskManager:
 
     async def start(self) -> None:
         self._stop_event.clear()
+        recovered, preserved = recover_merged_archive_deltas(get_data_dir())
+        if recovered:
+            logging.info("Recovered %s interrupted archive deltas", recovered)
+        if preserved:
+            logging.warning("Preserved %s archive deltas for manual recovery", preserved)
         self._cleanup_stale_runtime_files()
         settings = get_app_settings(self.db)
         worker_count = max(1, min(8, int(settings.get("max_concurrency", 1))))
@@ -467,38 +474,40 @@ class TaskManager:
         return run_id
 
     async def cancel_run(self, run_id: int) -> bool:
-        self.cancelled_runs.add(run_id)
-        proc = self.active_procs.get(run_id)
-        if proc is not None and proc.returncode is None:
-            try:
-                pgid = os.getpgid(proc.pid)
-                os.killpg(pgid, signal.SIGTERM)
-            except Exception:
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=5.0)
-            except asyncio.TimeoutError:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except Exception:
-                    proc.kill()
-            return True
-
-        # If queued (not started yet), mark cancelled immediately in DB
         with self.db.session() as conn:
             row = conn.execute("SELECT status FROM runs WHERE id = ?", (run_id,)).fetchone()
-            if row and row["status"] == "queued":
-                conn.execute(
+            if row is None:
+                return False
+            if row["status"] == "queued":
+                cur = conn.execute(
                     "UPDATE runs SET status = 'cancelled', finished_at = ?, error_category = 'cancelled', error_summary = '队列中被取消' WHERE id = ?",
                     (utc_now_iso(), run_id),
                 )
-                self._emit_run_event(run_id, {"type": "done", "status": "cancelled"})
-                self._emit_global_event({"type": "run_finished", "run_id": run_id, "status": "cancelled"})
-                return True
-        return False
+                cancelled_while_queued = cur.rowcount == 1
+            else:
+                cancelled_while_queued = False
+
+        if cancelled_while_queued:
+            self._emit_run_event(run_id, {"type": "done", "status": "cancelled"})
+            self._emit_global_event({"type": "run_finished", "run_id": run_id, "status": "cancelled"})
+            return True
+
+        proc = self.active_procs.get(run_id)
+        if row["status"] != "running":
+            if proc is None or proc.returncode is not None:
+                return False
+            stopped = await _terminate_subprocess(proc)
+            if stopped:
+                self.active_procs.pop(run_id, None)
+            return stopped
+
+        self.cancelled_runs.add(run_id)
+        if proc is not None and proc.returncode is None:
+            stopped = await _terminate_subprocess(proc)
+            if not stopped:
+                logging.error("Subprocess for run #%s remained active after termination", run_id)
+                return False
+        return True
 
     async def _worker_loop(self, _worker_idx: int) -> None:
         cur_task = asyncio.current_task()
@@ -530,6 +539,22 @@ class TaskManager:
                 else None
             )
 
+        if run["task_id"] is not None and task is None:
+            finished_at = utc_now_iso()
+            with self.db.session() as conn:
+                conn.execute(
+                    """
+                    UPDATE runs
+                    SET status = 'cancelled', finished_at = ?, error_category = 'cancelled',
+                        error_summary = '任务已删除，排队运行已取消'
+                    WHERE id = ? AND status = 'queued'
+                    """,
+                    (finished_at, run_id),
+                )
+            self._emit_run_event(run_id, {"type": "done", "status": "cancelled"})
+            self._emit_global_event({"type": "run_finished", "run_id": run_id, "status": "cancelled"})
+            return
+
         if run_id in self.cancelled_runs:
             self.cancelled_runs.discard(run_id)
             return
@@ -539,6 +564,10 @@ class TaskManager:
         tmp_archive_path: Path | None = None
         tmp_conf_path: Path | None = None
         tmp_input_path: Path | None = None
+        proc: asyncio.subprocess.Process | None = None
+        archive_commit_attempted = False
+        archive_write_error = ""
+        target_archive_path: str | None = None
         finalized = False
         secret_values: list[str] = []
         t0 = time.monotonic()
@@ -709,7 +738,8 @@ class TaskManager:
                 cmd.extend(["-i", str(tmp_input_path)])
                 cmd_desc = f"gallery-dl {' '.join(shlex.quote(x) for x in cmd[3:-2])} -i <临时列表> (共 {len(real_urls)} 条 URL)"
             else:
-                cmd.extend(real_urls)
+                if real_urls:
+                    cmd.extend(["--", *real_urls])
                 cmd_desc = f"gallery-dl {' '.join(shlex.quote(x) for x in cmd[3:])}"
 
             started_at = utc_now_iso()
@@ -787,93 +817,138 @@ class TaskManager:
                 write_and_emit(f"[cmd] {cmd_desc}")
                 exit_code = None
 
-            proc: asyncio.subprocess.Process | None = None
             idle_timeout = _subprocess_idle_timeout()
             max_duration = _subprocess_max_duration()
             timed_out = False
             try:
                 if not input_error:
-                    proc = await asyncio.create_subprocess_exec(
-                        *cmd,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.STDOUT,
-                        start_new_session=True,
-                        limit=_SUBPROCESS_LINE_LIMIT,
-                    )
-                    self.active_procs[run_id] = proc
-                    assert proc.stdout is not None
-                    while True:
-                        elapsed = time.monotonic() - t0
-                        remaining_total = max_duration - elapsed
-                        if remaining_total <= 0:
-                            timed_out = True
-                            timeout_msg = f"执行总时长超过上限 ({int(max_duration)}s)，已强制终止子进程"
-                            errors.append(timeout_msg)
-                            write_and_emit(f"[manager][error] {timeout_msg}")
-                            await _terminate_subprocess(proc)
-                            break
-                        step_timeout = min(idle_timeout, remaining_total) if idle_timeout > 0 else remaining_total
-                        try:
-                            raw_bytes = await asyncio.wait_for(_read_output_line(proc.stdout), timeout=step_timeout)
-                        except asyncio.TimeoutError:
-                            timed_out = True
-                            is_total = (max_duration - (time.monotonic() - t0)) <= 0.05
-                            timeout_msg = (
-                                f"执行总时长超过上限 ({int(max_duration)}s)，已强制终止子进程"
-                                if is_total
-                                else f"子进程超过 {idle_timeout:g}s 无输出，已判定挂起并强制终止"
+                    if run_id not in self.cancelled_runs:
+                        spawn_task = asyncio.create_task(
+                            asyncio.create_subprocess_exec(
+                                *cmd,
+                                stdout=asyncio.subprocess.PIPE,
+                                stderr=asyncio.subprocess.STDOUT,
+                                start_new_session=True,
+                                limit=_SUBPROCESS_LINE_LIMIT,
                             )
-                            errors.append(timeout_msg)
-                            write_and_emit(f"[manager][error] {timeout_msg}")
-                            await _terminate_subprocess(proc)
-                            break
-                        if not raw_bytes:
-                            break
-                        raw_line = raw_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
-                        parsed = parse_gallery_dl_line(raw_line, dl_dir)
-                        kind = parsed["kind"]
-                        if kind == "downloaded_file":
-                            downloaded_files.append(parsed["path"])
-                            self._emit_run_event(run_id, {"type": "file", "file_path": parsed["path"]})
-                            flush_progress(force_sse=True, force_db=True)
-                        elif kind == "skipped_file":
-                            skipped_count += 1
-                            flush_progress()
-                        elif kind == "postprocess_ok":
-                            postprocess_ok += 1
-                            flush_progress()
-                        elif kind == "postprocess_warn":
-                            postprocess_warn += 1
-                            flush_progress()
-                        elif kind == "error":
-                            errors.append(parsed["message"])
-                        write_and_emit(raw_line)
+                        )
+                        try:
+                            proc = await asyncio.shield(spawn_task)
+                        except asyncio.CancelledError:
+                            proc = await spawn_task
+                            self.active_procs[run_id] = proc
+                            self.cancelled_runs.add(run_id)
+                            await asyncio.shield(_terminate_subprocess(proc))
+                            raise
+                        self.active_procs[run_id] = proc
 
-                    try:
-                        exit_code = await asyncio.wait_for(proc.wait(), timeout=15.0)
-                    except asyncio.TimeoutError:
+                    if proc is None:
+                        exit_code = -1
+                    elif run_id in self.cancelled_runs:
                         await _terminate_subprocess(proc)
                         exit_code = proc.returncode
-                    if timed_out and (exit_code is None or exit_code == 0):
-                        exit_code = -1
+                    else:
+                        assert proc.stdout is not None
+                        while True:
+                            elapsed = time.monotonic() - t0
+                            remaining_total = max_duration - elapsed
+                            if remaining_total <= 0:
+                                timed_out = True
+                                timeout_msg = f"执行总时长超过上限 ({int(max_duration)}s)，已强制终止子进程"
+                                errors.append(timeout_msg)
+                                write_and_emit(f"[manager][error] {timeout_msg}")
+                                await _terminate_subprocess(proc)
+                                break
+                            step_timeout = min(idle_timeout, remaining_total) if idle_timeout > 0 else remaining_total
+                            try:
+                                raw_bytes = await asyncio.wait_for(_read_output_line(proc.stdout), timeout=step_timeout)
+                            except asyncio.TimeoutError:
+                                timed_out = True
+                                is_total = (max_duration - (time.monotonic() - t0)) <= 0.05
+                                timeout_msg = (
+                                    f"执行总时长超过上限 ({int(max_duration)}s)，已强制终止子进程"
+                                    if is_total
+                                    else f"子进程超过 {idle_timeout:g}s 无输出，已判定挂起并强制终止"
+                                )
+                                errors.append(timeout_msg)
+                                write_and_emit(f"[manager][error] {timeout_msg}")
+                                await _terminate_subprocess(proc)
+                                break
+                            if not raw_bytes:
+                                break
+                            raw_line = raw_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
+                            parsed = parse_gallery_dl_line(raw_line, dl_dir)
+                            kind = parsed["kind"]
+                            if kind == "downloaded_file":
+                                downloaded_files.append(parsed["path"])
+                                self._emit_run_event(run_id, {"type": "file", "file_path": parsed["path"]})
+                                flush_progress(force_sse=True, force_db=True)
+                            elif kind == "skipped_file":
+                                skipped_count += 1
+                                flush_progress()
+                            elif kind == "postprocess_ok":
+                                postprocess_ok += 1
+                                flush_progress()
+                            elif kind == "postprocess_warn":
+                                postprocess_warn += 1
+                                flush_progress()
+                            elif kind == "error":
+                                errors.append(parsed["message"])
+                            write_and_emit(raw_line)
+
+                        try:
+                            exit_code = await asyncio.wait_for(proc.wait(), timeout=15.0)
+                        except asyncio.TimeoutError:
+                            await _terminate_subprocess(proc)
+                            exit_code = proc.returncode
+                        if timed_out and (exit_code is None or exit_code == 0):
+                            exit_code = -1
+            except asyncio.CancelledError:
+                self.cancelled_runs.add(run_id)
+                if proc is not None and proc.returncode is None:
+                    await asyncio.shield(_terminate_subprocess(proc))
+                raise
             except Exception as exc:
                 errors.append(str(exc))
-                write_and_emit(f"[manager][error] 进程执行异常: {exc}")
                 # Never leave gallery-dl running unattended: nobody would drain its pipe or be able to cancel it.
                 if proc is not None and proc.returncode is None:
                     try:
                         await _terminate_subprocess(proc)
                     except Exception as term_exc:
-                        write_and_emit(f"[manager][error] 终止子进程失败: {term_exc}")
+                        errors.append(f"终止子进程失败: {term_exc}")
                     exit_code = proc.returncode
+                try:
+                    write_and_emit(f"[manager][error] 进程执行异常: {exc}")
+                except Exception:
+                    logging.exception("Unable to write subprocess error for run #%s", run_id)
             finally:
-                self.active_procs.pop(run_id, None)
-                if tmp_archive_path is not None and merged_pre_entries is not None:
+                if proc is not None and proc.returncode is None:
                     try:
-                        added_entries = commit_merged_archive_delta(tmp_archive_path, Path(target_archive_path), merged_pre_entries)
-                        write_and_emit(f"[archive] 已将 {added_entries} 条新增去重记录写回 {Path(target_archive_path).name}")
-                    except Exception as exc:
-                        write_and_emit(f"[archive][warn] 合并去重库回写失败: {exc}")
+                        await _terminate_subprocess(proc)
+                    except Exception as term_exc:
+                        errors.append(f"终止子进程失败: {term_exc}")
+            if tmp_archive_path is not None and merged_pre_entries is not None:
+                archive_commit_attempted = True
+                try:
+                    added_entries = commit_merged_archive_delta(
+                        tmp_archive_path,
+                        Path(target_archive_path),
+                        merged_pre_entries,
+                    )
+                    archive_success_message = f"[archive] 已将 {added_entries} 条新增去重记录写回 {Path(target_archive_path).name}"
+                except Exception as exc:
+                    archive_write_error = f"合并去重库回写失败: {exc}"
+                    archive_success_message = ""
+            else:
+                archive_success_message = ""
+            if proc is None or proc.returncode is not None:
+                self.active_procs.pop(run_id, None)
+
+            if archive_write_error:
+                errors.append(archive_write_error)
+                write_and_emit(f"[archive][error] {archive_write_error}，增量文件已保留供恢复")
+            elif archive_success_message:
+                write_and_emit(archive_success_message)
 
             cancelled = run_id in self.cancelled_runs
             self.cancelled_runs.discard(run_id)
@@ -965,6 +1040,49 @@ class TaskManager:
             except Exception as exc:
                 print(f"[notifier] failed to dispatch notification for run #{run_id}: {exc}", flush=True)
 
+        except asyncio.CancelledError:
+            self.cancelled_runs.add(run_id)
+            if proc is not None and proc.returncode is None:
+                try:
+                    await asyncio.shield(_terminate_subprocess(proc))
+                except Exception as term_exc:
+                    logging.error("Failed to terminate subprocess for cancelled run #%s: %s", run_id, term_exc)
+
+            if not finalized:
+                if (
+                    not archive_commit_attempted
+                    and tmp_archive_path is not None
+                    and merged_pre_entries is not None
+                    and target_archive_path is not None
+                ):
+                    archive_commit_attempted = True
+                    try:
+                        commit_merged_archive_delta(
+                            tmp_archive_path,
+                            Path(target_archive_path),
+                            merged_pre_entries,
+                        )
+                    except Exception as archive_exc:
+                        archive_write_error = f"合并去重库回写失败: {archive_exc}"
+
+                finished_at = utc_now_iso()
+                summary = archive_write_error or "任务运行协程已取消"
+                try:
+                    with self.db.session() as conn:
+                        conn.execute(
+                            """
+                            UPDATE runs
+                            SET status = 'cancelled', finished_at = ?, duration_sec = ?,
+                                error_category = 'cancelled', error_summary = ?
+                            WHERE id = ? AND status IN ('queued', 'running')
+                            """,
+                            (finished_at, round(time.monotonic() - t0, 2), summary, run_id),
+                        )
+                except Exception as db_exc:
+                    logging.exception("Failed to persist cancelled state for run #%s: %s", run_id, db_exc)
+                self._emit_run_event(run_id, {"type": "done", "status": "cancelled"})
+                self._emit_global_event({"type": "run_finished", "run_id": run_id, "status": "cancelled"})
+                finalized = True
         except Exception as exc:
             err_msg = redact_text(str(exc), secret_values)[:400] or type(exc).__name__
             finished_at = utc_now_iso()
@@ -996,7 +1114,8 @@ class TaskManager:
                 self._emit_run_event(run_id, {"type": "done", "status": "failed", "exit_code": None})
                 self._emit_global_event({"type": "run_finished", "run_id": run_id, "status": "failed"})
         finally:
-            self.active_procs.pop(run_id, None)
+            if proc is None or proc.returncode is not None:
+                self.active_procs.pop(run_id, None)
             self.live_runs.pop(run_id, None)
             self.cancelled_runs.discard(run_id)
             if log_fh is not None:
@@ -1010,17 +1129,10 @@ class TaskManager:
                         tmp_p.unlink(missing_ok=True)
                     except Exception:
                         pass
-            if tmp_archive_path is not None:
-                for p in (tmp_archive_path, Path(f"{tmp_archive_path}-wal"), Path(f"{tmp_archive_path}-shm")):
-                    try:
-                        p.unlink(missing_ok=True)
-                    except Exception:
-                        pass
 
     _STALE_RUNTIME_PATTERNS = (
         ".runtime-conf-*.json",
         ".runtime-input-*.txt",
-        ".runtime-archive-*.sqlite3*",
         ".probe-conf-*.json",
     )
 

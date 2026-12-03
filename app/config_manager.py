@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
 import re
 import shlex
@@ -812,8 +813,8 @@ def read_archive_entries(archive_path: Path) -> set[str]:
         conn = sqlite3.connect(f"file:{archive_path}?mode=ro", uri=True, timeout=5.0)
         rows = conn.execute("SELECT entry FROM archive").fetchall()
         return {str(r[0]) for r in rows if r and r[0]}
-    except sqlite3.Error:
-        return set()
+    except sqlite3.Error as exc:
+        raise RuntimeError(f"无法读取 archive 数据库 {archive_path}: {exc}") from exc
     finally:
         if conn is not None:
             conn.close()
@@ -827,15 +828,22 @@ def prepare_merged_archive(target_path: Path, extra_paths: list[Path], tmp_path:
             pre_entries |= read_archive_entries(ep)
 
     tmp_path.parent.mkdir(parents=True, exist_ok=True)
-    for p in (tmp_path, Path(f"{tmp_path}-wal"), Path(f"{tmp_path}-shm")):
-        p.unlink(missing_ok=True)
+    if any(path.exists() for path in (tmp_path, Path(f"{tmp_path}-wal"), Path(f"{tmp_path}-shm"))):
+        raise FileExistsError(f"临时 archive 已存在，拒绝覆盖: {tmp_path}")
 
     conn = sqlite3.connect(str(tmp_path), timeout=10.0)
     try:
-        conn.execute("CREATE TABLE IF NOT EXISTS archive (entry TEXT PRIMARY KEY) WITHOUT ROWID")
+        conn.execute("CREATE TABLE archive (entry TEXT PRIMARY KEY) WITHOUT ROWID")
+        conn.execute("CREATE TABLE gdlm_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.execute("CREATE TABLE gdlm_baseline (entry TEXT PRIMARY KEY) WITHOUT ROWID")
+        conn.execute("INSERT INTO gdlm_metadata (key, value) VALUES ('target_name', ?)", (target_path.name,))
         if pre_entries:
             conn.executemany(
                 "INSERT OR IGNORE INTO archive (entry) VALUES (?)",
+                [(e,) for e in sorted(pre_entries)],
+            )
+            conn.executemany(
+                "INSERT INTO gdlm_baseline (entry) VALUES (?)",
                 [(e,) for e in sorted(pre_entries)],
             )
         conn.commit()
@@ -844,30 +852,88 @@ def prepare_merged_archive(target_path: Path, extra_paths: list[Path], tmp_path:
     return pre_entries
 
 
-def commit_merged_archive_delta(tmp_path: Path, target_path: Path, pre_entries: set[str]) -> int:
-    """Persist only newly downloaded archive entries from tmp_path back to target_path and clean up."""
+def _read_archive_delta(tmp_path: Path, pre_entries: set[str] | None) -> tuple[str | None, list[str]]:
+    conn = sqlite3.connect(f"file:{tmp_path}?mode=ro", uri=True, timeout=5.0)
     try:
-        after_entries = read_archive_entries(tmp_path)
-        new_entries = sorted(after_entries - pre_entries)
-        if new_entries:
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(str(target_path), timeout=10.0)
-            try:
-                conn.execute("CREATE TABLE IF NOT EXISTS archive (entry TEXT PRIMARY KEY) WITHOUT ROWID")
-                conn.executemany(
-                    "INSERT OR IGNORE INTO archive (entry) VALUES (?)",
-                    [(e,) for e in new_entries],
-                )
-                conn.commit()
-            finally:
-                conn.close()
-        return len(new_entries)
+        table_names = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if "archive" not in table_names:
+            raise RuntimeError(f"临时 archive 缺少 archive 表: {tmp_path}")
+
+        target_name: str | None = None
+        if "gdlm_metadata" in table_names:
+            row = conn.execute("SELECT value FROM gdlm_metadata WHERE key = 'target_name'").fetchone()
+            target_name = str(row[0]) if row and row[0] else None
+        if pre_entries is None:
+            if "gdlm_baseline" not in table_names:
+                raise RuntimeError(f"临时 archive 缺少恢复元数据，保留文件供人工恢复: {tmp_path}")
+            new_entries = conn.execute(
+                "SELECT entry FROM archive WHERE entry NOT IN (SELECT entry FROM gdlm_baseline) ORDER BY entry"
+            ).fetchall()
+        else:
+            baseline = set(pre_entries)
+            after_entries = {str(row[0]) for row in conn.execute("SELECT entry FROM archive") if row[0]}
+            return target_name, sorted(after_entries - baseline)
+        return target_name, [str(row[0]) for row in new_entries if row[0]]
+    except sqlite3.Error as exc:
+        raise RuntimeError(f"无法读取临时 archive {tmp_path}: {exc}") from exc
     finally:
-        for p in (tmp_path, Path(f"{tmp_path}-wal"), Path(f"{tmp_path}-shm")):
-            try:
-                p.unlink(missing_ok=True)
-            except Exception:
-                pass
+        conn.close()
+
+
+def _remove_archive_delta_files(tmp_path: Path) -> None:
+    for path in (tmp_path, Path(f"{tmp_path}-wal"), Path(f"{tmp_path}-shm")):
+        path.unlink(missing_ok=True)
+
+
+def commit_merged_archive_delta(
+    tmp_path: Path,
+    target_path: Path,
+    pre_entries: set[str] | None = None,
+) -> int:
+    """Persist new archive entries and remove the delta only after SQLite commits successfully."""
+    target_name, new_entries = _read_archive_delta(tmp_path, pre_entries)
+    if target_name is not None and target_name != target_path.name:
+        raise RuntimeError(f"临时 archive 的目标不匹配: {target_name} != {target_path.name}")
+    if new_entries:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(target_path), timeout=10.0)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("CREATE TABLE IF NOT EXISTS archive (entry TEXT PRIMARY KEY) WITHOUT ROWID")
+            conn.executemany(
+                "INSERT OR IGNORE INTO archive (entry) VALUES (?)",
+                [(entry,) for entry in new_entries],
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+    _remove_archive_delta_files(tmp_path)
+    return len(new_entries)
+
+
+def recover_merged_archive_deltas(data_dir: Path | None = None) -> tuple[int, int]:
+    """Idempotently recover interrupted archive writes and preserve files lacking safe metadata."""
+    base = (data_dir if data_dir is not None else get_data_dir()).resolve()
+    recovered = 0
+    preserved = 0
+    for tmp_path in base.glob(".runtime-archive-*.sqlite3"):
+        try:
+            target_name, _ = _read_archive_delta(tmp_path, None)
+            if not target_name:
+                raise RuntimeError(f"临时 archive 缺少目标文件名: {tmp_path}")
+            safe_name = validate_archive_name(target_name)
+            target_path = (base / safe_name).resolve()
+            if target_path.parent != base:
+                raise RuntimeError(f"临时 archive 目标超出数据目录: {target_name}")
+            commit_merged_archive_delta(tmp_path, target_path)
+            recovered += 1
+        except Exception as exc:
+            preserved += 1
+            logging.warning("保留未能恢复的 archive 增量 %s: %s", tmp_path.name, exc)
+    return recovered, preserved
 
 
 def synthesize_runtime_config(
