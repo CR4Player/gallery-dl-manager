@@ -268,7 +268,21 @@ async function renderGeneralTab(root, ctx, isStale = () => false) {
 }
 
 async function renderAuthTab(root, isStale = () => false) {
-  const status = await api.get("/api/auth/status", { noAuthRedirect: true }).catch(() => ({ auth_disabled: true }));
+  let status;
+  try {
+    status = await api.get("/api/auth/status", { noAuthRedirect: true });
+  } catch (err) {
+    if (isStale()) return;
+    root.replaceChildren(
+      el(
+        "div",
+        { class: "fl-card stack" },
+        cardHead("Web 登录认证状态", { iconName: "lock" }),
+        infoBar({ tone: "danger", title: "读取认证状态失败", body: err.message })
+      )
+    );
+    return;
+  }
   if (isStale()) return;
   if (status?.auth_disabled) {
     root.replaceChildren(

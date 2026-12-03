@@ -103,12 +103,26 @@ export async function renderTaskDetail(container, route, ctx) {
   const titleTextNode = el("span", null, currentName || `任务 #${task.id}`);
   const subtitleTextNode = el("span", null);
   const dirtyBadge = el("span", { class: "fl-badge warn hidden" }, "未保存");
+  let initialOptions = null;
+  const normalizeOptions = (options) => ({
+    ...options,
+    site_profiles: Object.fromEntries(
+      Object.entries(options.site_profiles || {}).sort(([left], [right]) => left.localeCompare(right))
+    ),
+  });
+  const normalizeUrls = (value) =>
+    (Array.isArray(value) ? value : String(value || "").split(/\r?\n/))
+      .map((line) => String(line).trim())
+      .filter((line) => line && !line.startsWith("#"));
 
   const syncDirty = () => {
     const dirty =
-      currentName !== (task.name || "") ||
-      currentNotes !== (task.notes || "") ||
-      currentCron !== (task.cron_expr || "");
+      currentName.trim() !== String(task.name || "").trim() ||
+      currentNotes.trim() !== String(task.notes || "").trim() ||
+      currentCron.trim() !== String(task.cron_expr || "").trim() ||
+      JSON.stringify(normalizeUrls(urlsIn.value)) !== JSON.stringify(normalizeUrls(task.urls)) ||
+      (inputSel.value || "") !== (task.input_file || "") ||
+      (initialOptions !== null && JSON.stringify(normalizeOptions(optCtrl.getPayload())) !== JSON.stringify(initialOptions));
     dirtyBadge.classList.toggle("hidden", !dirty);
   };
 
@@ -520,10 +534,18 @@ export async function renderTaskDetail(container, route, ctx) {
     taskId: task.id,
     getContextUrls: () => urlsIn.value,
     getInputFile: () => inputSel.value,
+    onChange: syncDirty,
   });
+  initialOptions = normalizeOptions(optCtrl.getPayload());
 
-  urlsIn.addEventListener("input", () => optCtrl.refreshPreview());
-  inputSel.addEventListener("change", () => optCtrl.refreshPreview());
+  urlsIn.addEventListener("input", () => {
+    syncDirty();
+    optCtrl.refreshPreview();
+  });
+  inputSel.addEventListener("change", () => {
+    syncDirty();
+    optCtrl.refreshPreview();
+  });
 
   const saveBtn = el("button", { type: "submit", class: "fl-btn accent" }, icon("save", 15), el("span", null, "保存修改"));
 

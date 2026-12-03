@@ -48,7 +48,13 @@ export async function renderActivity(container, _route, ctx) {
         title: "总览",
         subtitle: `Archive 去重条目 ${storage.archive_entries ?? 0} · X / Twitter 收藏 ${storage.twitter_sync_ids ?? 0} · NAS 列表 ${storage.input_files_count ?? 0}`,
         actions: [
-          el("button", { type: "button", class: "fl-btn sm", onClick: loadAndRender }, icon("refresh", 14), el("span", null, "刷新状态")),
+          el("button", { type: "button", class: "fl-btn sm", onClick: async () => {
+            try {
+              await loadAndRender();
+            } catch (err) {
+              toast("刷新总览失败：" + err.message, "danger");
+            }
+          } }, icon("refresh", 14), el("span", null, "刷新状态")),
           el("button", { type: "button", class: "fl-btn accent sm", onClick: () => ctx?.openNewDownload?.() }, icon("plus", 14), el("span", null, "新建下载")),
         ],
       })
@@ -198,7 +204,8 @@ export async function renderActivity(container, _route, ctx) {
                   });
                   if (!ok) return;
                   try {
-                    await api.post(`/api/runs/${r.id}/cancel`, {});
+                    const cancelResult = await api.post(`/api/runs/${r.id}/cancel`, {});
+                    if (!cancelResult?.ok) throw new Error("该运行可能已结束，无法取消");
                     toast(`已请求中止 Run #${r.id}`, "ok");
                     loadAndRender();
                   } catch (err) {

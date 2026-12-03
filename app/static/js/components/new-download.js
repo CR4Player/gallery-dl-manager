@@ -6,6 +6,9 @@ import { createDownloadOptions } from "./download-options.js";
 
 let initialized = false;
 let optionsCtrl = null;
+let drawerDataReady = false;
+let drawerDataPromise = null;
+let drawerDataLoading = false;
 let siteHealthMap = {};
 let listSource = "local";
 let localFileLines = [];
@@ -43,6 +46,18 @@ function updateMergeHint(urlsEl, inputSel) {
   } else {
     mergeHintEl.classList.add("hidden");
   }
+}
+
+function setDrawerDataLoading(loading) {
+  drawerDataLoading = loading;
+  const submitBtn = document.getElementById("nd-submit-btn");
+  const inputSel = document.getElementById("nd-input-file");
+
+  if (submitBtn) submitBtn.disabled = loading;
+  if (inputSel) inputSel.disabled = loading;
+  document.querySelectorAll("#nd-list-source-seg .fl-seg-btn").forEach((btn) => {
+    btn.disabled = loading;
+  });
 }
 
 function setListSource(nextSource, { clearOther = true } = {}) {
@@ -192,6 +207,14 @@ async function populateDrawerData(prefill = {}) {
     fileStatus.classList.add("hidden");
     fileStatus.textContent = "";
   }
+  if (inputSel) {
+    inputSel.replaceChildren(el("option", { value: "" }, "正在加载 NAS 列表…"));
+  }
+  if (optionsSlot) {
+    optionsSlot.innerHTML = "";
+    optionsSlot.setAttribute("aria-busy", "true");
+    optionsCtrl = null;
+  }
 
   if (urlsEl) {
     urlsEl.value = prefill.urls !== undefined
@@ -235,6 +258,7 @@ async function populateDrawerData(prefill = {}) {
       getSimulate: () => Boolean(simEl?.checked),
     });
     optionsSlot.appendChild(optionsCtrl.el);
+    optionsSlot.removeAttribute("aria-busy");
   }
 
   setListSource(prefill.input_file ? "nas" : "local", { clearOther: false });
@@ -332,6 +356,7 @@ function ensureBound() {
 
   form?.addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (drawerDataLoading) return;
     const urls = getCombinedUrls(urlsEl);
     const inputFile = getActiveInputFile(inputSel);
 
@@ -356,6 +381,8 @@ function ensureBound() {
         ...optPayload,
       });
       resetDrawerForm();
+      drawerDataReady = false;
+      drawerDataPromise = null;
       dialog?.close?.();
       toast(res?.run_id ? `已加入下载队列 (Run #${res.run_id})` : "已加入下载队列");
       if (res?.run_id) {
@@ -383,5 +410,23 @@ export async function openDownloadDrawer(prefill = {}) {
   if (typeof dialog.showModal === "function" && !dialog.open) {
     dialog.showModal();
   }
-  await populateDrawerData(prefill);
+
+  const hasPrefill = Object.keys(prefill || {}).length > 0;
+  if (hasPrefill && drawerDataPromise) await drawerDataPromise;
+  if (hasPrefill) drawerDataReady = false;
+  if (!drawerDataReady) {
+    if (!drawerDataPromise) {
+      setDrawerDataLoading(true);
+      const loadPromise = populateDrawerData(prefill)
+        .then(() => {
+          drawerDataReady = true;
+        })
+        .finally(() => {
+          if (drawerDataPromise === loadPromise) drawerDataPromise = null;
+          setDrawerDataLoading(false);
+        });
+      drawerDataPromise = loadPromise;
+    }
+    await drawerDataPromise;
+  }
 }

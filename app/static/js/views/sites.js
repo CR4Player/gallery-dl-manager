@@ -30,7 +30,7 @@ function extractQueryHost(raw) {
 
 export async function renderSites(container) {
   const [profilesRes, syncRes, extractorsRes] = await Promise.all([
-    api.get("/api/site-profiles").catch(() => null),
+    api.get("/api/site-profiles"),
     api.get("/api/twitter-sync/status").catch(() => null),
     api.get("/api/extractors").catch(() => null),
   ]);

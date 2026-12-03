@@ -22,6 +22,8 @@ export async function renderRuns(container, route, ctx) {
   const isGone = () => destroyed || Boolean(ctx?.isStale?.());
   let activeEs = null;
   let activeViewer = null;
+  let lastAuthStatusCheck = 0;
+  let authStatusCheckPending = false;
   // Each loadRunDetail call takes a token; only the latest may touch the pane or open a stream (F-H2).
   let detailLoadSeq = 0;
 
@@ -218,7 +220,8 @@ export async function renderRuns(container, route, ctx) {
               });
               if (!ok) return;
               try {
-                await api.post(`/api/runs/${run.id}/cancel`, {});
+                const cancelResult = await api.post(`/api/runs/${run.id}/cancel`, {});
+                if (!cancelResult?.ok) throw new Error("该运行可能已结束，无法取消");
                 toast(`已发送中止信号 Run #${run.id}`, "ok");
                 if (!activeEs) {
                   loadRunDetail(run.id);
@@ -398,6 +401,10 @@ export async function renderRuns(container, route, ctx) {
       es.onerror = () => {
         sseNotice.textContent = "实时日志连接暂时中断，浏览器正在自动重连…";
         sseNotice.classList.remove("hidden");
+        const now = Date.now();
+        if (authStatusCheckPending || now - lastAuthStatusCheck < 15000) return;
+        lastAuthStatusCheck = now;
+        authStatusCheckPending = true;
         fetch("/api/auth/status", { credentials: "same-origin" })
           .then((r) => (r.ok ? r.json() : null))
           .then((st) => {
@@ -406,7 +413,10 @@ export async function renderRuns(container, route, ctx) {
               location.replace(st.configured ? "/login" : "/setup");
             }
           })
-          .catch(() => {});
+          .catch(() => {})
+          .finally(() => {
+            authStatusCheckPending = false;
+          });
       };
 
       // Backend /api/runs/{id}/stream emits unnamed `data: {"type": "...", ...}` frames
