@@ -9,6 +9,7 @@ import {
   fmtTimeShort,
   fmtDuration,
   relTime,
+  debounce,
   SITE_LABELS,
 } from "../util.js";
 import { navigate } from "../router.js";
@@ -17,14 +18,20 @@ import { icon } from "../icons.js";
 
 export async function renderActivity(container, _route, ctx) {
   let destroyed = false;
+  // Gone once cleaned up, or once the router has moved on (cleanup only arrives after render returns).
+  const isGone = () => destroyed || Boolean(ctx?.isStale?.());
+
+  // Only the latest load may render; an older, slower response must not replace a newer page (F-M8).
+  let loadSeq = 0;
 
   async function loadAndRender() {
+    const myLoad = ++loadSeq;
     const [dash, healthRes, sitesRes] = await Promise.all([
       api.get("/api/dashboard"),
       api.get("/health", { noAuthRedirect: true }).catch(() => null),
       api.get("/api/sites/health").catch(() => null),
     ]);
-    if (destroyed) return;
+    if (isGone() || myLoad !== loadSeq) return;
 
     const stats = dash?.stats || {};
     const activeRuns = Array.isArray(dash?.active_runs) ? dash.active_runs : [];
@@ -362,9 +369,10 @@ export async function renderActivity(container, _route, ctx) {
 
   await loadAndRender();
 
-  const onEvt = () => {
-    if (!destroyed) loadAndRender().catch(() => {});
-  };
+  // A batch run fires many events at once; coalesce them into one reload (F-M8).
+  const onEvt = debounce(() => {
+    if (!isGone()) loadAndRender().catch(() => {});
+  }, 500);
   const unsubs = [
     events.on("scheduler", onEvt),
     events.on("run_queued", onEvt),
@@ -376,6 +384,7 @@ export async function renderActivity(container, _route, ctx) {
 
   return () => {
     destroyed = true;
+    onEvt.cancel();
     unsubs.forEach((u) => u());
   };
 }

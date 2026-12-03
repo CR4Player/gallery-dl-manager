@@ -47,6 +47,8 @@ function fmtRunSlot(raw) {
 
 export async function renderTaskDetail(container, route, ctx) {
   let destroyed = false;
+  // Gone once cleaned up, or once the router has moved on (cleanup only arrives after render returns).
+  const isGone = () => destroyed || Boolean(ctx?.isStale?.());
   const taskId = route.id;
 
   const [detailRes, inputsRes, overviewRes] = await Promise.all([
@@ -57,7 +59,7 @@ export async function renderTaskDetail(container, route, ctx) {
     api.get("/api/inputs").catch(() => null),
     api.get("/api/config/overview").catch(() => null),
   ]);
-  if (destroyed) return;
+  if (isGone()) return;
 
   const task = detailRes?.task;
 
@@ -352,7 +354,7 @@ export async function renderTaskDetail(container, route, ctx) {
     }
     try {
       const res = await api.post("/api/cron/preview", { cron_expr: trimmed });
-      if (destroyed) return false;
+      if (isGone()) return false;
       currentCron = res?.normalized || trimmed;
       currentCronDesc = res?.description || currentCron;
       currentNextRuns = Array.isArray(res?.next_runs) ? res.next_runs.slice(0, 3) : [];
@@ -365,7 +367,7 @@ export async function renderTaskDetail(container, route, ctx) {
       renderScheduleView();
       return true;
     } catch (err) {
-      if (destroyed) return false;
+      if (isGone()) return false;
       cronErrNode.textContent = `表达式无效：${err.message}`;
       cronErrNode.classList.remove("hidden");
       return false;
@@ -428,7 +430,7 @@ export async function renderTaskDetail(container, route, ctx) {
     if (cancelingCron) return;
     if (e.relatedTarget && cronEditor.contains(e.relatedTarget)) return;
     setTimeout(() => {
-      if (!destroyed && !cancelingCron && !cronEditor.contains(document.activeElement)) {
+      if (!isGone() && !cancelingCron && !cronEditor.contains(document.activeElement)) {
         closeCronEdit(true);
       }
     }, 0);
@@ -455,7 +457,7 @@ export async function renderTaskDetail(container, route, ctx) {
         enablePill.disabled = true;
         try {
           const res = await api.post(`/api/tasks/${encodeURIComponent(taskId)}/toggle`);
-          if (destroyed) return;
+          if (isGone()) return;
           const updated = res?.task;
           currentEnabled = Boolean(updated ? updated.enabled : !currentEnabled);
           if (updated && Array.isArray(updated.next_runs) && updated.next_runs.length) {
@@ -471,7 +473,7 @@ export async function renderTaskDetail(container, route, ctx) {
           toast(`切换状态失败：${err.message}`, "danger");
         } finally {
           toggling = false;
-          if (!destroyed) enablePill.disabled = false;
+          if (!isGone()) enablePill.disabled = false;
         }
       },
     },
@@ -709,9 +711,8 @@ export async function renderTaskDetail(container, route, ctx) {
           });
           toast("任务配置已保存");
           await ctx?.refreshHeader?.();
-          if (!destroyed) {
-            await renderTaskDetail(container, route, ctx);
-          }
+          // Re-mount through the router so this instance's cleanup runs (F-M3).
+          if (!isGone()) await ctx?.remount?.();
         } catch (err) {
           toast(`保存失败：${err.message}`, "danger");
         } finally {

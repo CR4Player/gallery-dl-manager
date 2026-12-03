@@ -7,15 +7,17 @@ import { icon } from "../icons.js";
  * Sidebar standalone page (#twitter-sync):
  * Overview stats, per-profile breakdown, and sync token / userscript quick access.
  */
-export async function renderTwitterSyncStats(container) {
+export async function renderTwitterSyncStats(container, _route, ctx) {
   let destroyed = false;
+  // Gone once cleaned up, or once the router has moved on (cleanup only arrives after render returns).
+  const isGone = () => destroyed || Boolean(ctx?.isStale?.());
 
   async function renderBody() {
     let statusRes = null;
     try {
       statusRes = await api.get("/api/twitter-sync/status");
     } catch (err) {
-      if (!destroyed) {
+      if (!isGone()) {
         container.replaceChildren(
           el(
             "div",
@@ -32,7 +34,7 @@ export async function renderTwitterSyncStats(container) {
       }
       return;
     }
-    if (destroyed) return;
+    if (isGone()) return;
 
     const data = statusRes || {};
     const profiles = Array.isArray(data.profiles) ? data.profiles : [];

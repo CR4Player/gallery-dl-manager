@@ -341,11 +341,28 @@ function initHeaderActions() {
   });
 }
 
-async function mountRoute(route) {
+let activeAbort = null;
+
+/**
+ * Mount a route into a fresh per-navigation root (`.fl-route`, display: contents).
+ *
+ * Views write into the `container` they receive. Once the user navigates away, that root is
+ * detached from #app-main, so a stale render finishing late only touches a detached node and can
+ * no longer overwrite the page that replaced it (F-H1). Views also get `ctx.isStale()` and
+ * `ctx.signal` to skip side effects and abort fetches, and `ctx.remount()` to re-render
+ * themselves through this function so the old instance is always cleaned up (F-M3).
+ */
+async function mountRoute(route, { keepScroll = false } = {}) {
   const main = document.getElementById("app-main");
   if (!main) return;
   const seq = ++navSeq;
   updateNavActive(route.nav);
+
+  const savedScroll = keepScroll ? { main: main.scrollTop, win: window.scrollY } : null;
+
+  activeAbort?.abort();
+  const abort = new AbortController();
+  activeAbort = abort;
 
   if (typeof activeCleanup === "function") {
     try {
@@ -357,10 +374,8 @@ async function mountRoute(route) {
   }
 
   const renderer = VIEWS[route.view] || renderActivity;
-  main.innerHTML = "";
-  main.scrollTo?.(0, 0);
-  window.scrollTo?.(0, 0);
-  main.appendChild(
+  const root = el("div", { class: "fl-route" });
+  root.appendChild(
     el(
       "div",
       { class: "fl-infobar" },
@@ -368,16 +383,34 @@ async function mountRoute(route) {
       el("div", { class: "infobar-body" }, "正在载入页面内容…")
     )
   );
+  if (keepScroll) {
+    // Keep the old page's height while re-rendering so the scroll position can be restored.
+    // (Set on <main>: the display: contents root has no box of its own.)
+    main.style.minBlockSize = `${main.scrollHeight}px`;
+  }
+  if (!keepScroll) main.style.minBlockSize = "";
+  main.replaceChildren(root);
+  if (!keepScroll) {
+    main.scrollTo?.(0, 0);
+    window.scrollTo?.(0, 0);
+  }
 
+  const isStale = () => seq !== navSeq;
   try {
-    const cleanup = await renderer(main, route, {
+    const cleanup = await renderer(root, route, {
       refreshHeader: async () => {
         await Promise.all([refreshHealthAndTasksBadge(), refreshAlerts()]);
       },
       openNewDownload: openDownloadDrawer,
       authDisabled: () => authDisabled,
+      isStale,
+      signal: abort.signal,
+      remount: () => {
+        if (!isStale()) return mountRoute(parseHash(location.hash), { keepScroll: true });
+        return Promise.resolve();
+      },
     });
-    if (seq !== navSeq) {
+    if (isStale()) {
       if (typeof cleanup === "function") {
         try {
           cleanup();
@@ -388,11 +421,17 @@ async function mountRoute(route) {
       return;
     }
     activeCleanup = typeof cleanup === "function" ? cleanup : null;
-    main.focus({ preventScroll: true });
+    if (savedScroll) {
+      main.style.minBlockSize = "";
+      main.scrollTop = savedScroll.main;
+      window.scrollTo?.(0, savedScroll.win);
+    } else {
+      main.focus({ preventScroll: true });
+    }
   } catch (err) {
-    if (seq !== navSeq) return;
-    main.innerHTML = "";
-    main.appendChild(
+    if (isStale()) return;
+    main.style.minBlockSize = "";
+    root.replaceChildren(
       el(
         "div",
         { class: "fl-infobar danger" },

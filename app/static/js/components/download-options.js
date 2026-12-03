@@ -207,6 +207,11 @@ export function createDownloadOptions({
     );
   }
 
+  // Signature of the option sets last rendered; when unchanged only the values are synced, so a
+  // preview refresh does not rebuild the <select>s under the user's keyboard focus (F-M7).
+  let profileSelectorsSig = null;
+  const profileSelects = new Map();
+
   function renderProfileSelectors(sitesHint = []) {
     const merged = new Set([
       ...getLocalMatchedSites(),
@@ -216,10 +221,28 @@ export function createDownloadOptions({
     if (!showSites.length) {
       profileBindCard.classList.add("hidden");
       profileBindGrid.replaceChildren();
+      profileSelectorsSig = null;
+      profileSelects.clear();
       renderDedupSources(sitesHint);
       return;
     }
     profileBindCard.classList.remove("hidden");
+    const sig = JSON.stringify(
+      showSites.map((site) => [
+        site,
+        (profilesBySite[site] || []).map((p) => [p.id, p.name, Boolean(p.is_default), p.effective_archive_name || "", p.archive_name || ""]),
+      ])
+    );
+    if (sig === profileSelectorsSig) {
+      for (const [site, sel] of profileSelects) {
+        const want = state.site_profiles[site] ? String(state.site_profiles[site]) : "";
+        if (sel.value !== want) sel.value = want;
+      }
+      renderDedupSources(sitesHint);
+      return;
+    }
+    profileSelectorsSig = sig;
+    profileSelects.clear();
     profileBindGrid.replaceChildren(
       ...showSites.map((site) => {
         const list = profilesBySite[site] || [];
@@ -255,6 +278,7 @@ export function createDownloadOptions({
             );
           })
         );
+        profileSelects.set(site, sel);
         return field(`${SITE_LABELS[site] || site} (${site})`, sel);
       })
     );
@@ -737,7 +761,10 @@ export function createDownloadOptions({
     );
   }
 
+  // Responses can arrive out of order; only the latest request may render (F-M7).
+  let effectiveSeq = 0;
   const fetchEffective = debounce(async () => {
+    const mySeq = ++effectiveSeq;
     const rawUrls = String(getContextUrls() || "")
       .split(/\r?\n/)
       .map((l) => l.trim())
@@ -750,6 +777,7 @@ export function createDownloadOptions({
         simulate: Boolean(getSimulate()),
         ...getPayload(),
       });
+      if (mySeq !== effectiveSeq) return;
       if (!res || !res.fields) {
         renderLocalFallback();
         return;
@@ -810,6 +838,7 @@ export function createDownloadOptions({
         confDetails.classList.add("hidden");
       }
     } catch {
+      if (mySeq !== effectiveSeq) return;
       renderLocalFallback();
     }
   }, 220);

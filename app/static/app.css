@@ -502,6 +502,11 @@
     flex: 1;
   }
 
+  /* Per-navigation root inside <main>; contents mode keeps <main>'s flex layout for the page. */
+  .fl-route {
+    display: contents;
+  }
+
   .fl-mobile-nav {
     display: none;
   }
@@ -4546,7 +4551,8 @@
    -------------------------------------------------------------------------- */
 @layer utilities {
   /* Loading centred: when <main> contains only a loading infobar, fill the viewport */
-  .fl-main:has(> .fl-infobar:only-child) {
+  .fl-main:has(> .fl-infobar:only-child),
+  .fl-main:has(> .fl-route:only-child > .fl-infobar:only-child) {
     display: flex;
     align-items: center;
     justify-content: center;

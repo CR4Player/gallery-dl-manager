@@ -18,8 +18,12 @@ const ACTIVE_STATUSES = new Set(["queued", "running"]);
 
 export async function renderRuns(container, route, ctx) {
   let destroyed = false;
+  // Gone once cleaned up, or once the router has moved on (cleanup only arrives after render returns).
+  const isGone = () => destroyed || Boolean(ctx?.isStale?.());
   let activeEs = null;
   let activeViewer = null;
+  // Each loadRunDetail call takes a token; only the latest may touch the pane or open a stream (F-H2).
+  let detailLoadSeq = 0;
 
   let runs = [];
   let selectedId = route.id ? String(route.id) : null;
@@ -86,7 +90,7 @@ export async function renderRuns(container, route, ctx) {
     if (append && runs.length) params.set("before_id", String(runs[runs.length - 1].id));
 
     const res = await api.get(`/api/runs?${params.toString()}`);
-    if (destroyed) return;
+    if (isGone()) return;
     const items = Array.isArray(res?.runs) ? res.runs : [];
     runs = append ? [...runs, ...items] : items;
     const total = Number(res?.total ?? items.length);
@@ -144,6 +148,8 @@ export async function renderRuns(container, route, ctx) {
   }
 
   async function loadRunDetail(runId) {
+    const myLoad = ++detailLoadSeq;
+    const superseded = () => isGone() || myLoad !== detailLoadSeq || String(selectedId) !== String(runId);
     closeStream();
     if (!runId) {
       detailPaneEl.replaceChildren(
@@ -164,10 +170,13 @@ export async function renderRuns(container, route, ctx) {
     try {
       detail = await api.get(`/api/runs/${encodeURIComponent(runId)}`);
     } catch (err) {
+      if (superseded()) return;
       detailPaneEl.replaceChildren(infoBar({ tone: "danger", title: "读取运行详情失败", body: err.message }));
       return;
     }
-    if (destroyed || String(selectedId) !== String(runId)) return;
+    if (superseded()) return;
+    // Another load may have opened a stream while this one was waiting.
+    closeStream();
 
     const run = detail?.run || detail;
     const filesList = Array.isArray(detail?.files) ? detail.files : [];
@@ -437,17 +446,18 @@ export async function renderRuns(container, route, ctx) {
     } else {
       try {
         const rawLog = await api.get(`/api/runs/${encodeURIComponent(run.id)}/log`);
-        if (destroyed || String(selectedId) !== String(run.id)) return;
+        if (superseded()) return;
         const rawLines = typeof rawLog === "string" ? rawLog.split(/\r?\n/) : [];
         viewer.setLines(rawLines.filter((l, i, arr) => i < arr.length - 1 || l !== ""));
       } catch (err) {
+        if (superseded()) return;
         viewer.setLines([`[err] 读取日志失败: ${err.message}`]);
       }
     }
   }
 
   await fetchRuns(false);
-  if (destroyed) return;
+  if (isGone()) return;
 
   const statusSel = el(
     "select",
@@ -558,7 +568,7 @@ export async function renderRuns(container, route, ctx) {
   loadRunDetail(selectedId);
 
   const onListChange = async () => {
-    if (destroyed) return;
+    if (isGone()) return;
     await fetchRuns(false, true).catch(() => {});
     renderRunList();
   };

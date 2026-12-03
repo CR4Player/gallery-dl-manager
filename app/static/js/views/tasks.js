@@ -17,6 +17,8 @@ import { icon } from "../icons.js";
 
 export async function renderTasks(container, _route, ctx) {
   let destroyed = false;
+  // Gone once cleaned up, or once the router has moved on (cleanup only arrives after render returns).
+  const isGone = () => destroyed || Boolean(ctx?.isStale?.());
   let tasks = [];
   let inputs = [];
   let overview = null;
@@ -54,13 +56,17 @@ export async function renderTasks(container, _route, ctx) {
     listWrap
   );
 
+  // Only the latest fetch may replace the list state (F-M8).
+  let fetchSeq = 0;
+
   async function fetchData() {
+    const myFetch = ++fetchSeq;
     const [tasksRes, inputsRes, overviewRes] = await Promise.all([
       api.get("/api/tasks"),
       api.get("/api/inputs").catch(() => null),
       api.get("/api/config/overview").catch(() => null),
     ]);
-    if (destroyed) return;
+    if (isGone() || myFetch !== fetchSeq) return;
     tasks = Array.isArray(tasksRes?.tasks) ? tasksRes.tasks : [];
     inputs = Array.isArray(inputsRes?.files) ? inputsRes.files : [];
     overview = overviewRes;
@@ -583,7 +589,7 @@ export async function renderTasks(container, _route, ctx) {
   }
 
   await fetchData();
-  if (destroyed) return;
+  if (isGone()) return;
 
   const filterButtons = [
     { value: "all", label: "全部" },
@@ -675,17 +681,20 @@ export async function renderTasks(container, _route, ctx) {
   renderBatchBar();
   container.replaceChildren(page);
 
-  const onEvt = async () => {
-    if (destroyed) return;
+  // Coalesce bursts of events (e.g. a batch run) into one refresh (F-M8).
+  const onEvt = debounce(async () => {
+    if (isGone()) return;
     await fetchData().catch(() => {});
+    if (isGone()) return;
     renderList();
     renderBatchBar();
-  };
+  }, 500);
   const unsub1 = events.on("tasks_changed", onEvt);
   const unsub2 = events.on("run_finished", onEvt);
 
   return () => {
     destroyed = true;
+    onEvt.cancel();
     unsub1();
     unsub2();
   };

@@ -12,6 +12,8 @@ import {
 
 export async function renderSiteDetail(container, route, ctx) {
   let destroyed = false;
+  // Gone once cleaned up, or once the router has moved on (cleanup only arrives after render returns).
+  const isGone = () => destroyed || Boolean(ctx?.isStale?.());
   const routeProfileId = route.profileId ? Number(route.profileId) : null;
   const routeSite = route.site || "";
   if (!routeProfileId && !routeSite) {
@@ -33,7 +35,7 @@ export async function renderSiteDetail(container, route, ctx) {
       api.get("/api/site-profiles").catch(() => null),
     ]);
   } catch (err) {
-    if (!destroyed) {
+    if (!isGone()) {
       toast(`加载站点档案失败：${err.message}`, "danger");
       navigate("#sites");
     }
@@ -41,7 +43,7 @@ export async function renderSiteDetail(container, route, ctx) {
       destroyed = true;
     };
   }
-  if (destroyed) return;
+  if (isGone()) return;
 
   const info = siteInfo || { site: routeSite, postprocess_config: {}, cookie_keys: [] };
   const site = info.site || routeSite;
@@ -367,7 +369,7 @@ export async function renderSiteDetail(container, route, ctx) {
         proxy_mode: probeProxySel.value,
         proxy_url: probeProxySel.value === "custom" ? probeCustomProxyIn.value.trim() : "",
       });
-      if (destroyed) return;
+      if (isGone()) return;
       const nodes = [];
       if (res?.ok) {
         toast("元数据探测完成");
@@ -423,7 +425,7 @@ export async function renderSiteDetail(container, route, ctx) {
       }
       probeResultWrap.replaceChildren(...nodes);
     } catch (err) {
-      if (destroyed) return;
+      if (isGone()) return;
       probeResultWrap.replaceChildren(infoBar({ tone: "danger", title: "探测失败", body: err.message }));
       toast(`探测失败：${err.message}`, "danger");
     } finally {
@@ -535,7 +537,7 @@ export async function renderSiteDetail(container, route, ctx) {
       iconConfig: iconState,
       domains: siteDomainsList,
       onStatus: (st) => {
-        if (destroyed) return;
+        if (isGone()) return;
         iconStatusEl.textContent = st?.message || "";
         iconStatusEl.className = st?.ok === false ? "xs text-warn" : "muted xs";
       },
@@ -920,11 +922,12 @@ export async function renderSiteDetail(container, route, ctx) {
             : await api.post("/api/site-profiles", { site, ...payload });
           toast(`已保存「${SITE_LABELS[site] || site} · ${profileName}」（当前 Cookie ${res?.cookie_count ?? 0} 项）`);
           await ctx?.refreshHeader?.();
-          if (!destroyed) {
+          if (!isGone()) {
             if (!profileId && res?.profile?.id) {
               navigate(`#site/profile/${encodeURIComponent(res.profile.id)}`);
             } else {
-              await renderSiteDetail(container, route, ctx);
+              // Re-mount through the router so this instance's cleanup runs (F-M3).
+              await ctx?.remount?.();
             }
           }
         } catch (err) {

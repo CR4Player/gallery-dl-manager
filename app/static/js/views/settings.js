@@ -69,6 +69,8 @@ function settingRow(title, description, control, { tooltip = "" } = {}) {
 
 export async function renderSettings(container, route, ctx) {
   let destroyed = false;
+  // Gone once cleaned up, or once the router has moved on (cleanup only arrives after render returns).
+  const isGone = () => destroyed || Boolean(ctx?.isStale?.());
   const activeTab = TABS.some((t) => t.id === route.tab) ? route.tab : "general";
 
   const navEl = el(
@@ -113,12 +115,12 @@ export async function renderSettings(container, route, ctx) {
   );
 
   requestAnimationFrame(() => {
-    if (!destroyed && window.matchMedia("(max-width: 900px)").matches) {
+    if (!isGone() && window.matchMedia("(max-width: 900px)").matches) {
       navEl.querySelector('[aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "center" });
     }
   });
 
-  const isStale = () => destroyed;
+  const isStale = isGone;
   if (activeTab === "general") {
     await renderGeneralTab(bodyEl, ctx, isStale);
   } else if (activeTab === "auth") {
