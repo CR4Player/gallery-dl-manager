@@ -123,6 +123,40 @@ class ApiAndRunnerFixesTests(unittest.TestCase):
         self.env_patch.stop()
         self.tmp.cleanup()
 
+    def test_read_output_line_survives_overlong_lines(self) -> None:
+        """B-H1: a >limit line used to raise ValueError and leave gallery-dl running unsupervised."""
+        import sys
+
+        from app.runner import _read_output_line
+
+        async def _scenario() -> bytes:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", "import sys; sys.stdout.write('x' * 70000 + '\\nafter\\n')",
+                stdout=asyncio.subprocess.PIPE, limit=1024,
+            )
+            chunks = []
+            while chunk := await _read_output_line(proc.stdout):
+                chunks.append(chunk)
+            await proc.wait()
+            return b"".join(chunks)
+
+        out = asyncio.run(_scenario())
+        self.assertEqual(out.replace(b"\r\n", b"\n"), b"x" * 70000 + b"\nafter\n")
+
+    def test_stale_runtime_files_cleaned_on_start(self) -> None:
+        """B-H2: temp configs (with cookies) left by a SIGKILLed container are removed at startup."""
+        stale = [".runtime-conf-3-ab.json", ".runtime-input-3-ab.txt", ".runtime-archive-3-ab.sqlite3",
+                 ".runtime-archive-3-ab.sqlite3-wal", ".probe-conf-cd.json"]
+        keep = ["archive.sqlite3", "notes.runtime-conf.json"]
+        for name in stale + keep:
+            (self.data_dir / name).write_text("{}")
+        mgr = TaskManager(self.db)
+        self.assertEqual(mgr._cleanup_stale_runtime_files(), len(stale))
+        for name in stale:
+            self.assertFalse((self.data_dir / name).exists(), name)
+        for name in keep:
+            self.assertTrue((self.data_dir / name).exists(), name)
+
     def test_combined_urls_and_input_file_effective_and_execution(self) -> None:
         save_input_file("batch.txt", "https://x.com/user1/likes\nhttps://x.com/user2/likes\n")
         eff = compute_effective_config(
@@ -888,6 +922,31 @@ class Phase1SiteProfilesAndSchemaTests(unittest.TestCase):
 
         asyncio.run(_scenario())
 
+    @unittest.skipUnless(create_app is not None, "starlette not installed")
+    def test_site_option_null_clears_override(self) -> None:
+        """F-H3: the site editor now sends null for a cleared option; the stored override must go."""
+        app = create_app(self.db)
+
+        async def _scenario():
+            st, _, b = await asgi_request(
+                app, "POST", "/api/site-profiles",
+                body={"site": "twitter", "name": "主号", "site_options": {"retweets": True, "videos": False}},
+            )
+            self.assertEqual(st, 201)
+            pid = json.loads(b)["profile"]["id"]
+
+            st2, _, _ = await asgi_request(
+                app, "PUT", f"/api/site-profiles/{pid}",
+                body={"site_options": {"retweets": None, "videos": False}},
+            )
+            self.assertEqual(st2, 200)
+            _, _, b3 = await asgi_request(app, "GET", f"/api/site-profiles/{pid}")
+            opts = json.loads(b3)["site_options"]
+            self.assertNotIn("retweets", opts)
+            self.assertIs(opts["videos"], False)
+
+        asyncio.run(_scenario())
+
 
 class ReviewHardeningTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -966,6 +1025,9 @@ class ReviewHardeningTests(unittest.TestCase):
             async def readline(self):
                 await asyncio.sleep(5.0)
                 return b""
+
+            async def readuntil(self, _sep=b"\n"):
+                return await self.readline()
 
         class HangingProc:
             pid = 99998

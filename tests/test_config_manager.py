@@ -207,8 +207,7 @@ class ConfigManagerTests(unittest.TestCase):
         self.assertEqual(rt_inherit["extractor"]["archive-event"], ["file", "skip"])
         cmd = rt_inherit["extractor"]["rule34"]["postprocessors"][0]["command"]
         self.assertIn("{created_at:%Y-%m-%dT%H:%M:%S}", cmd)
-        self.assertIn("--extra-arg", cmd)
-        self.assertIn("-Artist={tags_artist}", cmd)
+        self.assertIn("--extra-arg=-Artist={tags_artist}", cmd)
 
         rt_custom = synthesize_runtime_config(
             base,

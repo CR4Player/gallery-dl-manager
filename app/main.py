@@ -31,6 +31,14 @@ def cmd_reset_web_auth() -> int:
     return 0
 
 
+def _graceful_shutdown_timeout() -> int:
+    raw = os.environ.get("WEB_GRACEFUL_SHUTDOWN_TIMEOUT", "3")
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 3
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="gallery-dl-manager")
     parser.add_argument("--serve", action="store_true", help="Run web console and scheduler")
@@ -46,7 +54,17 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_reset_web_auth()
 
     app = create_app()
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info", access_log=False)
+    # Open SSE streams (/api/events is always connected while a console tab is open) would
+    # otherwise block uvicorn's shutdown forever, so lifespan teardown (terminating gallery-dl,
+    # writing back archive deltas, removing temp configs) never ran before Docker's SIGKILL.
+    uvicorn.run(
+        app,
+        host=args.host,
+        port=args.port,
+        log_level="info",
+        access_log=False,
+        timeout_graceful_shutdown=_graceful_shutdown_timeout(),
+    )
     return 0
 
 

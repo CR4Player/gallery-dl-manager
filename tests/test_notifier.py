@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -168,6 +169,61 @@ class NotifierTests(unittest.TestCase):
                 )
                 self.assertEqual([r["id"] for r in alert_res], ["bark_ipad", "wh_1"])
                 self.assertEqual(len(sent_calls), 2)
+
+    def test_malformed_url_fails_one_channel_without_leaking_token(self):
+        """B-H4: a bad URL must not raise, must not leak the bot token, and must not block other channels."""
+        with tempfile.TemporaryDirectory() as td:
+            db = Database(Path(td) / "app.db")
+            db.init_schema()
+            # Written directly: configs saved before URL validation existed can still hold bad URLs.
+            db.set_setting(
+                "notification_config_json",
+                json.dumps({
+                    "enabled": True,
+                    "notify_on": ["failed"],
+                    "channels": [
+                        {"id": "tg", "type": "telegram", "enabled": True,
+                         "config": {"bot_token": "123456:SECRET-TOKEN", "chat_id": "1", "api_base": "api.telegram.org"}},
+                        {"id": "bk", "type": "bark", "enabled": True, "config": {"device_key": "dev-key"}},
+                    ],
+                }),
+            )
+            real_post = notifier._http_post_json
+            sent = []
+
+            def selective_post(url, payload, **kwargs):
+                if "/bot" in url:
+                    return real_post(url, payload, **kwargs)  # real code path, fails before any network I/O
+                sent.append(url)
+                return True, "HTTP 200: ok"
+
+            with patch("app.notifier._http_post_json", side_effect=selective_post):
+                res = notifier.notify_run_finished(
+                    db, run_id=1, task_id=1, task_name="t", status="failed", previous_status=None,
+                    error_category="runtime_error", error_summary="x", downloaded_count=0, duration_sec=1.0,
+                )
+            by_id = {r["id"]: r for r in res}
+            self.assertFalse(by_id["tg"]["ok"])
+            self.assertNotIn("SECRET-TOKEN", by_id["tg"]["detail"])
+            self.assertTrue(by_id["bk"]["ok"])
+            self.assertEqual(len(sent), 1)
+            with db.session() as conn:
+                details = [r["detail"] for r in conn.execute("SELECT detail FROM notification_logs").fetchall()]
+            self.assertEqual(len(details), 2)
+            self.assertFalse(any("SECRET-TOKEN" in d for d in details))
+
+    def test_save_rejects_non_http_channel_urls(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Database(Path(td) / "app.db")
+            db.init_schema()
+            for bad in ("api.telegram.org", "file:///etc/passwd", "javascript:alert(1)"):
+                with self.assertRaises(ValueError):
+                    notifier.save_notification_config(db, {"channels": [
+                        {"type": "telegram", "config": {"bot_token": "t", "chat_id": "1", "api_base": bad}},
+                    ]})
+            # Empty URL is allowed (the channel is simply reported as unconfigured at send time).
+            saved = notifier.save_notification_config(db, {"channels": [{"type": "webhook", "config": {"url": ""}}]})
+            self.assertEqual(saved["channels"][0]["config"]["url"], "")
 
 
 if __name__ == "__main__":

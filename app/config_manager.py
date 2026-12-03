@@ -227,8 +227,10 @@ def build_postprocessor_spec(
             tokens = shlex.split(extra_args.strip())
         except ValueError as exc:
             raise ValueError(f"额外 ExifTool 参数引号格式有误: {exc}") from exc
+        # ExifTool args start with "-", so pass them as "--extra-arg=<tok>";
+        # a separate token would be parsed by argparse as another option.
         for tok in tokens:
-            cmd.extend(["--extra-arg", tok])
+            cmd.append(f"--extra-arg={tok}")
     cmd.extend(["--path", "{_path}"])
     return {"name": "exec", "on": "file", "command": cmd}
 
@@ -264,10 +266,10 @@ def describe_postprocess_preview(
     )
     vid_cmd = (
         "exiftool -overwrite_original -q -api QuickTimeUTC=1 "
-        "-MediaCreateDate=<UTC时间> -MediaModifyDate=<UTC时间> "
-        "-CreateDate=<UTC时间> -ModifyDate=<UTC时间> "
-        "-TrackCreateDate=<UTC时间> -TrackModifyDate=<UTC时间> "
-        "-DateTimeOriginal=<UTC时间> "
+        "-MediaCreateDate=<UTC时间>+00:00 -MediaModifyDate=<UTC时间>+00:00 "
+        "-CreateDate=<UTC时间>+00:00 -ModifyDate=<UTC时间>+00:00 "
+        "-TrackCreateDate=<UTC时间>+00:00 -TrackModifyDate=<UTC时间>+00:00 "
+        "-DateTimeOriginal=<UTC时间>+00:00 "
         f"{extra_part}{{_path}}"
     )
     return {

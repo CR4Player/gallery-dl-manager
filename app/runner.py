@@ -104,6 +104,24 @@ async def _terminate_subprocess(proc: asyncio.subprocess.Process) -> None:
         pass
 
 
+# StreamReader buffer limit for gallery-dl output (asyncio default is 64 KiB per line).
+_SUBPROCESS_LINE_LIMIT = 4 * 1024 * 1024
+
+
+async def _read_output_line(stream: asyncio.StreamReader) -> bytes:
+    """Read one output line; an over-long line is returned in chunks instead of raising.
+
+    `StreamReader.readline()` raises ValueError for lines above the buffer limit, which used to
+    abort the read loop and leave gallery-dl running with nobody draining its pipe.
+    """
+    try:
+        return await stream.readuntil(b"\n")
+    except asyncio.IncompleteReadError as exc:
+        return exc.partial
+    except asyncio.LimitOverrunError as exc:
+        return await stream.read(exc.consumed or _SUBPROCESS_LINE_LIMIT)
+
+
 def tail_log_lines(path: Path | None, max_lines: int = DEFAULT_LOG_TAIL_LINES) -> tuple[list[str], bool]:
     """Read the last `max_lines` lines from a UTF-8 log file in bounded O(tail) chunks."""
     if path is None or not path.is_file():
@@ -304,6 +322,7 @@ class TaskManager:
 
     async def start(self) -> None:
         self._stop_event.clear()
+        self._cleanup_stale_runtime_files()
         settings = get_app_settings(self.db)
         worker_count = max(1, min(8, int(settings.get("max_concurrency", 1))))
         self._target_concurrency = worker_count
@@ -332,8 +351,14 @@ class TaskManager:
 
     async def stop(self) -> None:
         self._stop_event.set()
-        for run_id in list(self.active_procs):
-            await self.cancel_run(run_id)
+        # Cancel concurrently so several active runs fit inside the container's stop grace period.
+        active_ids = list(self.active_procs)
+        if active_ids:
+            await asyncio.gather(*(self.cancel_run(rid) for rid in active_ids), return_exceptions=True)
+            # Let workers record the final status and write back archive deltas before cancelling them.
+            deadline = time.monotonic() + 5.0
+            while self.live_runs and time.monotonic() < deadline:
+                await asyncio.sleep(0.1)
         if self._scheduler_task:
             self._scheduler_task.cancel()
         for w in self._workers:
@@ -769,6 +794,7 @@ class TaskManager:
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.STDOUT,
                         start_new_session=True,
+                        limit=_SUBPROCESS_LINE_LIMIT,
                     )
                     self.active_procs[run_id] = proc
                     assert proc.stdout is not None
@@ -784,7 +810,7 @@ class TaskManager:
                             break
                         step_timeout = min(idle_timeout, remaining_total) if idle_timeout > 0 else remaining_total
                         try:
-                            raw_bytes = await asyncio.wait_for(proc.stdout.readline(), timeout=step_timeout)
+                            raw_bytes = await asyncio.wait_for(_read_output_line(proc.stdout), timeout=step_timeout)
                         except asyncio.TimeoutError:
                             timed_out = True
                             is_total = (max_duration - (time.monotonic() - t0)) <= 0.05
@@ -829,6 +855,13 @@ class TaskManager:
             except Exception as exc:
                 errors.append(str(exc))
                 write_and_emit(f"[manager][error] 进程执行异常: {exc}")
+                # Never leave gallery-dl running unattended: nobody would drain its pipe or be able to cancel it.
+                if proc is not None and proc.returncode is None:
+                    try:
+                        await _terminate_subprocess(proc)
+                    except Exception as term_exc:
+                        write_and_emit(f"[manager][error] 终止子进程失败: {term_exc}")
+                    exit_code = proc.returncode
             finally:
                 self.active_procs.pop(run_id, None)
                 if tmp_archive_path is not None and merged_pre_entries is not None:
@@ -979,6 +1012,34 @@ class TaskManager:
                         p.unlink(missing_ok=True)
                     except Exception:
                         pass
+
+    _STALE_RUNTIME_PATTERNS = (
+        ".runtime-conf-*.json",
+        ".runtime-input-*.txt",
+        ".runtime-archive-*.sqlite3*",
+        ".probe-conf-*.json",
+    )
+
+    def _cleanup_stale_runtime_files(self) -> int:
+        """Delete per-run temp files left behind by a killed container (they may contain cookies).
+
+        Called before any worker starts, so no live run can own these files.
+        """
+        removed = 0
+        data_dir = get_data_dir()
+        if not data_dir.is_dir():
+            return 0
+        for pattern in self._STALE_RUNTIME_PATTERNS:
+            for path in data_dir.glob(pattern):
+                try:
+                    if path.is_file():
+                        path.unlink()
+                        removed += 1
+                except OSError as exc:
+                    logging.warning(f"Failed to remove stale runtime file {path}: {exc}")
+        if removed:
+            print(f"[runner] 已清理 {removed} 个上次异常退出残留的临时运行文件", flush=True)
+        return removed
 
     def _cleanup_old_logs(self, retention_days: int) -> None:
         cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)

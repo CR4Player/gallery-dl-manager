@@ -175,8 +175,30 @@ def load_notification_config(db: Database) -> dict[str, Any]:
     return copy.deepcopy(DEFAULT_NOTIFICATION_CONFIG)
 
 
+CHANNEL_URL_FIELDS: dict[str, tuple[str, ...]] = {
+    "telegram": ("api_base",),
+    "feishu": ("webhook_url",),
+    "bark": ("server_url",),
+    "webhook": ("url",),
+}
+
+
+def validate_notification_config(cfg: dict[str, Any]) -> None:
+    """Reject channel URLs that are not absolute http(s) URLs (empty values are allowed)."""
+    for ch in cfg.get("channels") or []:
+        sub = ch.get("config") or {}
+        for field in CHANNEL_URL_FIELDS.get(ch.get("type", ""), ()):
+            val = str(sub.get(field) or "").strip()
+            if not val:
+                continue
+            parsed = urllib.parse.urlsplit(val)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise ValueError(f"通知渠道「{ch.get('name')}」的 {field} 必须是 http:// 或 https:// 开头的完整地址")
+
+
 def save_notification_config(db: Database, cfg: dict[str, Any]) -> dict[str, Any]:
     merged = normalize_notification_config(cfg)
+    validate_notification_config(merged)
     db.set_setting("notification_config_json", json.dumps(merged, ensure_ascii=False))
     return merged
 
@@ -188,6 +210,13 @@ def compute_feishu_sign(secret: str, timestamp: int) -> str:
     return base64.b64encode(hmac_code).decode("utf-8")
 
 
+def _redact_detail(detail: str, secrets: list[str]) -> str:
+    # Longest first so a URL that contains a token is replaced as a whole.
+    for s in sorted({s for s in secrets if s and len(s) >= 4}, key=len, reverse=True):
+        detail = detail.replace(s, "[REDACTED]")
+    return detail
+
+
 def _http_post_json(
     url: str,
     payload: dict[str, Any],
@@ -195,26 +224,30 @@ def _http_post_json(
     headers: dict[str, str] | None = None,
     proxy_url: str = "",
     timeout: int = 12,
+    secrets: list[str] | None = None,
 ) -> tuple[bool, str]:
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req_headers = {"Content-Type": "application/json; charset=utf-8"}
-    if headers:
-        req_headers.update(headers)
-    req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
-
-    handlers = []
-    if proxy_url:
-        handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
-    opener = urllib.request.build_opener(*handlers)
+    """POST JSON and return (ok, detail). Never raises; detail has URL and secrets redacted."""
+    redact = [url, *(secrets or [])]
     try:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req_headers = {"Content-Type": "application/json; charset=utf-8"}
+        if headers:
+            req_headers.update(headers)
+        # Request() raises ValueError for malformed URLs and quotes the URL (which may
+        # contain a bot token) in the message, so it must sit inside the try.
+        req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
+        handlers = []
+        if proxy_url:
+            handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+        opener = urllib.request.build_opener(*handlers)
         with opener.open(req, timeout=timeout) as resp:
             body = resp.read(512).decode("utf-8", errors="replace")
-            return 200 <= resp.status < 300, f"HTTP {resp.status}: {body[:160]}"
+            return 200 <= resp.status < 300, _redact_detail(f"HTTP {resp.status}: {body[:160]}", redact)
     except urllib.error.HTTPError as exc:
         body = exc.read(256).decode("utf-8", errors="replace")
-        return False, f"HTTP {exc.code}: {body[:160]}"
+        return False, _redact_detail(f"HTTP {exc.code}: {body[:160]}", redact)
     except Exception as exc:
-        return False, str(exc)
+        return False, _redact_detail(f"{type(exc).__name__}: {exc}", redact)
 
 
 def _format_log_channel(item: dict[str, Any]) -> str:
@@ -252,6 +285,7 @@ def dispatch_channel(
             url,
             {"chat_id": chat_id, "text": f"{title}\n\n{message}", "disable_web_page_preview": True},
             proxy_url=proxy_url,
+            secrets=[token],
         )
 
     if ch_type == "feishu":
@@ -267,7 +301,7 @@ def dispatch_channel(
             ts = int(time.time())
             payload["timestamp"] = str(ts)
             payload["sign"] = compute_feishu_sign(secret, ts)
-        return _http_post_json(webhook_url, payload, proxy_url=proxy_url)
+        return _http_post_json(webhook_url, payload, proxy_url=proxy_url, secrets=[secret])
 
     if ch_type == "bark":
         server = str(ch_cfg.get("server_url", "https://api.day.app")).strip().rstrip("/")
@@ -280,6 +314,7 @@ def dispatch_channel(
             url,
             {"device_key": key, "title": title, "body": message, "group": group or "gallery-dl"},
             proxy_url=proxy_url,
+            secrets=[key],
         )
 
     if ch_type == "webhook":
@@ -295,7 +330,9 @@ def dispatch_channel(
         except json.JSONDecodeError:
             return False, "Webhook 自定义 Headers JSON 格式错误"
         payload = {"title": title, "message": message, **event_meta}
-        return _http_post_json(url, payload, headers=custom_headers, proxy_url=proxy_url)
+        return _http_post_json(
+            url, payload, headers=custom_headers, proxy_url=proxy_url, secrets=list(custom_headers.values())
+        )
 
     return False, f"未知通道: {ch_type}"
 

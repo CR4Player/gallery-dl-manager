@@ -65,7 +65,10 @@ def build_exiftool_command(
 ) -> list[str]:
     extras = [a for a in (extra_args or []) if a]
     if kind == "video":
-        utc_str = dt_utc.strftime("%Y:%m:%d %H:%M:%S")
+        # With QuickTimeUTC=1, ExifTool treats a zone-less value as *local* time and converts it
+        # to UTC on write, shifting the stored atoms by the container's TZ offset. An explicit
+        # "+00:00" keeps the stored value at the true UTC instant (and gives XMP dates a zone).
+        utc_str = dt_utc.astimezone(timezone.utc).strftime("%Y:%m:%d %H:%M:%S") + "+00:00"
         return [
             "exiftool",
             "-overwrite_original",
@@ -144,7 +147,26 @@ def process_file(path: Path, raw_date: str | None, extra_args: list[str] | None 
     return status
 
 
+def _join_extra_arg_values(argv: list[str]) -> list[str]:
+    """Rewrite legacy "--extra-arg <value>" pairs into "--extra-arg=<value>".
+
+    ExifTool arguments start with "-", which argparse would otherwise treat as a new option.
+    """
+    out: list[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--extra-arg" and i + 1 < len(argv):
+            out.append(f"--extra-arg={argv[i + 1]}")
+            i += 2
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = _join_extra_arg_values(list(sys.argv[1:] if argv is None else argv))
     parser = argparse.ArgumentParser(description="gallery-dl-manager postprocessor")
     parser.add_argument("--date", default="", help="Post timestamp in UTC ISO format")
     parser.add_argument("--extra-arg", action="append", default=[], help="Extra exiftool CLI argument")

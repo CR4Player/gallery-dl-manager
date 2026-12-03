@@ -858,7 +858,12 @@ export async function renderSiteDetail(container, route, ctx) {
         const siteOptionsPayload = {};
         for (const [key, entry] of Object.entries(siteOptionInputs)) {
           const val = String(entry.ctrl.value ?? "").trim();
-          if (!val) continue;
+          // Send null for cleared fields so the backend removes the stored override;
+          // omitting the key would keep the old value forever.
+          if (!val) {
+            siteOptionsPayload[key] = null;
+            continue;
+          }
           if (entry.opt.type === "bool") {
             siteOptionsPayload[key] = val === "true";
           } else {
