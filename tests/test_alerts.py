@@ -80,6 +80,28 @@ class AlertsTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0], 3)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM notification_logs").fetchone()[0], 2)
 
+    def test_bulk_actions_cover_alerts_beyond_page_limit(self) -> None:
+        with self.db.session() as conn:
+            conn.executemany(
+                """
+                INSERT INTO runs (task_id, task_name, trigger_type, urls_json, status, created_at)
+                VALUES (?, ?, 'manual', '[]', 'failed', ?)
+                """,
+                [
+                    (1000 + index, f"Task {index}", f"2026-11-28T00:{index % 60:02d}:00+00:00")
+                    for index in range(205)
+                ],
+            )
+
+        page = list_alerts(self.db)
+        self.assertEqual(page["total"], 208)
+        self.assertEqual(page["unread_count"], 208)
+        self.assertEqual(len(page["items"]), 50)
+        self.assertEqual(mark_alerts_read(self.db, mark_all=True), 208)
+        self.assertEqual(list_alerts(self.db)["unread_count"], 0)
+        self.assertEqual(clear_alerts(self.db, clear_all=True), 208)
+        self.assertEqual(list_alerts(self.db)["total"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -542,6 +542,12 @@ def notify_run_finished(
 ) -> list[dict[str, Any]]:
     """Evaluate notification rules (failure / auth_error / partial / recovery) and send."""
     cfg = load_notification_config(db)
+    if status == "success" and previous_status in ("failed", "auth_error", "partial") and task_id is not None:
+        with db.session() as conn:
+            conn.execute(
+                "DELETE FROM settings WHERE key LIKE ?",
+                (f"notify_cooldown:task:{int(task_id)}:%",),
+            )
     if not cfg.get("enabled"):
         return []
 

@@ -26,7 +26,7 @@ def _parse_field(expr: str, min_val: int, max_val: int, is_dow: bool = False) ->
             start, end = int(a), int(b)
         else:
             val = int(range_str)
-            start, end = val, val
+            start, end = val, max_val if "/" in part else val
 
         if start < min_val or end > max_val or start > end:
             raise ValueError(f"Value out of range [{min_val}, {max_val}] in '{part}'")
@@ -52,7 +52,29 @@ def parse_cron(expr: str):
 def validate_cron(expr: str) -> str:
     """Normalize and validate cron expression, raising ValueError if invalid."""
     normalized = " ".join(expr.strip().split())
-    parse_cron(normalized)
+    spec = parse_cron(normalized)
+    minutes, hours, doms, months, dows, dom_any, dow_any = spec
+    has_matching_date = False
+    for year in range(2000, 2400):
+        for month in months:
+            for day in range(1, 32):
+                try:
+                    date = datetime(year, month, day)
+                except ValueError:
+                    continue
+                cron_dow = (date.weekday() + 1) % 7
+                dom_match = day in doms
+                dow_match = cron_dow in dows
+                day_matches = (dom_match or dow_match) if (not dom_any and not dow_any) else (dom_match and dow_match)
+                if day_matches:
+                    has_matching_date = True
+                    break
+            if has_matching_date:
+                break
+        if has_matching_date:
+            break
+    if not has_matching_date:
+        raise ValueError(f"Cron 表达式永远不会触发: '{normalized}'")
     return normalized
 
 
@@ -80,7 +102,9 @@ def next_runs(expr: str, count: int = 3, now: datetime | None = None) -> list[da
 
     base = now if now is not None else datetime.now().astimezone()
     cursor = base.replace(second=0, microsecond=0) + timedelta(minutes=1)
-    end_limit = cursor + timedelta(days=366)
+    # Gregorian dates and weekdays repeat every 400 years. Field-level jumps keep this
+    # search bounded while allowing sparse schedules such as a leap-day cron.
+    end_limit = cursor + timedelta(days=146097)
     results: list[datetime] = []
 
     while cursor < end_limit and len(results) < count:

@@ -63,21 +63,30 @@ SENSITIVE_KEYS = {
 
 
 def write_private_text(path: Path, text: str) -> None:
-    """Write UTF-8 text atomically created with restrictive 0600 permissions."""
+    """Atomically replace a UTF-8 text file with restrictive 0600 permissions."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    temp_path = path.with_name(f".{path.name}.{os.getpid()}.{os.urandom(8).hex()}.tmp")
+    fd = os.open(str(temp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         if hasattr(os, "fchmod"):
-            os.fchmod(fd, 0o600)
-    except OSError:
-        pass
-    try:
-        fh = os.fdopen(fd, "w", encoding="utf-8")
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(temp_path, path)
     except Exception:
-        os.close(fd)
+        if fd >= 0:
+            os.close(fd)
+        try:
+            temp_path.unlink()
+        except FileNotFoundError:
+            pass
         raise
-    with fh:
-        fh.write(text)
 
 
 def get_download_dir() -> Path:
@@ -653,7 +662,7 @@ def extract_secret_values(conf: dict[str, Any], extra_secrets: list[str] | None 
                         sv = str(cv)
                         if len(sv) >= 8:
                             secrets_found.add(sv)
-                elif lk in SENSITIVE_KEYS or parent_key == "cookies":
+                elif is_sensitive_config_key(lk, parent_key):
                     if isinstance(v, (str, int)) and len(str(v)) >= 6:
                         secrets_found.add(str(v))
                 else:
@@ -673,8 +682,18 @@ def extract_secret_values(conf: dict[str, Any], extra_secrets: list[str] | None 
 MASKED_SECRET = "<已隐藏，保存时保持原值>"
 
 
-def _is_secret_key(key: str, parent_key: str) -> bool:
-    return key.lower() in SENSITIVE_KEYS or parent_key == "cookies"
+def is_sensitive_config_key(key: str, parent_key: str = "") -> bool:
+    """Recognize credential-like gallery-dl keys across common naming styles."""
+    normalized = re.sub(r"[_\s]+", "-", key.casefold()).strip("-")
+    if parent_key.casefold() == "cookies":
+        return True
+    auth_key = normalized in {"auth", "authorization"} or normalized.startswith("auth-") or normalized.endswith("-auth")
+    return (
+        normalized in SENSITIVE_KEYS
+        or any(term in normalized for term in ("secret", "token", "password", "cookie"))
+        or auth_key
+        or bool(re.search(r"(?:^|-)key(?:-|$)", normalized))
+    )
 
 
 def mask_config_secrets(conf: dict[str, Any]) -> dict[str, Any]:
@@ -684,7 +703,7 @@ def mask_config_secrets(conf: dict[str, Any]) -> dict[str, Any]:
         if isinstance(node, dict):
             out: dict[str, Any] = {}
             for k, v in node.items():
-                if _is_secret_key(str(k), parent_key) and isinstance(v, (str, int)) and not isinstance(v, bool) and str(v) != "":
+                if is_sensitive_config_key(str(k), parent_key) and isinstance(v, (str, int)) and not isinstance(v, bool) and str(v) != "":
                     out[k] = MASKED_SECRET
                 else:
                     out[k] = walk(v, str(k).lower())
@@ -966,7 +985,7 @@ def synthesize_runtime_config(
     conf = normalize_base_config(base_config)
     extractor = conf.setdefault("extractor", {})
 
-    if isinstance(site_profiles, dict):
+    if isinstance(site_profiles, dict) and site_profiles:
         for raw_site, prof in site_profiles.items():
             site_key = str(raw_site or "").strip().lower()
             if site_key and isinstance(prof, dict) and isinstance(prof.get("config"), dict):
@@ -1049,7 +1068,7 @@ def synthesize_runtime_config(
             pps.append(pp_entry)
     elif postprocess_mode == "inherit":
         site_map: dict[str, dict[str, Any]] = {}
-        if isinstance(site_profiles, dict):
+        if isinstance(site_profiles, dict) and site_profiles:
             for s_key, prof in site_profiles.items():
                 if not isinstance(prof, dict):
                     continue

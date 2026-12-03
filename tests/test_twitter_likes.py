@@ -71,10 +71,12 @@ class TwitterLikesTests(unittest.TestCase):
         (tw_sub / "[2014-02-18] 435898800909979648_p1 @modelsmcgurk.jpg").write_bytes(b"x")
         (tw_sub / "[2017-05-03] 859815316649648128_p2 @QueerMeNow.jpg").write_bytes(b"x")
         (tw_sub / "1890123456789012345_1.mp4").write_bytes(b"x")
+        (tw_sub / "username_1234567890123456789_photo.jpg").write_bytes(b"x")
+        (tw_sub / "1234567890123456789_1234567890123456780.jpg").write_bytes(b"x")
         (tw_sub / "readme.txt").write_text("no ids", encoding="utf-8")
 
         res1 = scan_twitter_disk_dir(self.db, self.root / "dl")
-        self.assertEqual(res1["scanned_files"], 4)
+        self.assertEqual(res1["scanned_files"], 6)
         self.assertEqual(res1["found_ids"], 3)
         self.assertEqual(res1["inserted"], 3)
 

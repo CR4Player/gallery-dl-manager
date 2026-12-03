@@ -10,6 +10,8 @@ from app.config_manager import (
     import_legacy_if_needed,
     list_input_files,
     load_global_config,
+    MASKED_SECRET,
+    mask_config_secrets,
     parse_cookies_input,
     redact_text,
     save_input_file,
@@ -221,6 +223,7 @@ class ConfigManagerTests(unittest.TestCase):
 
     def test_corrupt_legacy_conf_skipped_and_private_write(self):
         from app.config_manager import write_private_text
+        from unittest.mock import patch
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -237,8 +240,53 @@ class ConfigManagerTests(unittest.TestCase):
             secret_file = root / "nested" / ".runtime-secret.json"
             write_private_text(secret_file, '{"secret":"ok"}')
             self.assertEqual(secret_file.read_text(encoding="utf-8"), '{"secret":"ok"}')
+            secret_file.write_text("original", encoding="utf-8")
+            with patch("app.config_manager.os.replace", side_effect=OSError("replace failed")):
+                with self.assertRaises(OSError):
+                    write_private_text(secret_file, "replacement")
+            self.assertEqual(secret_file.read_text(encoding="utf-8"), "original")
             if os.name == "posix":
                 self.assertEqual(secret_file.stat().st_mode & 0o777, 0o600)
+
+    def test_secret_redaction_covers_compound_keys_consistently(self):
+        from app.insights import redact_config_for_preview
+
+        config = {
+            "extractor": {
+                "tumblr": {
+                    "api-secret": "tumblr-secret-value",
+                    "access-token-secret": "access-secret-value",
+                    "author": "visible-author",
+                    "api_key": "api-key-value",
+                }
+            }
+        }
+        masked = mask_config_secrets(config)["extractor"]["tumblr"]
+        preview = redact_config_for_preview(config)["extractor"]["tumblr"]
+        for key in ("api-secret", "access-token-secret", "api_key"):
+            self.assertEqual(masked[key], MASKED_SECRET)
+            self.assertEqual(preview[key], "[REDACTED]")
+        self.assertEqual(masked["author"], "visible-author")
+
+    def test_empty_site_profiles_fall_back_to_global_postprocess_configs(self):
+        config = synthesize_runtime_config(
+            {"extractor": {"rule34": {}}},
+            postprocess_mode="inherit",
+            postprocess_default_sites=["twitter"],
+            postprocess_site_configs={
+                "rule34": {"enabled": True, "mode": "builtin", "date_template": "{date}"}
+            },
+            site_profiles={},
+        )
+        self.assertIn("postprocessors", config["extractor"]["rule34"])
+
+        default_site_config = synthesize_runtime_config(
+            {"extractor": {}},
+            postprocess_mode="inherit",
+            postprocess_default_sites=["twitter"],
+            site_profiles={},
+        )
+        self.assertIn("postprocessors", default_site_config["extractor"]["twitter"])
 
 
 if __name__ == "__main__":

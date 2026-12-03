@@ -4,7 +4,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from app.config_manager import save_global_config, save_input_file, save_postprocess_site_configs
+from app.config_manager import (
+    get_app_settings,
+    load_global_config,
+    save_global_config,
+    save_input_file,
+    save_postprocess_site_configs,
+)
 from app.db import Database, utc_now_iso
 from app.insights import (
     compute_effective_config,
@@ -178,6 +184,29 @@ class InsightsTests(unittest.TestCase):
         self.assertEqual(by_site["twitter"]["task_ids"], [int(t1)])
         self.assertEqual(by_site["bluesky"]["health"], "ok")
         self.assertTrue(by_site["bluesky"]["has_credentials"])
+
+    def test_sites_health_tolerates_corrupt_persisted_url_json(self) -> None:
+        now = utc_now_iso()
+        with self.db.session() as conn:
+            task_id = conn.execute(
+                """
+                INSERT INTO tasks (name, urls_json, enabled, cron_expr, created_at, updated_at)
+                VALUES ('Twitter task', ?, 1, '', ?, ?)
+                """,
+                ('[invalid json', now, now),
+            ).lastrowid
+            conn.execute(
+                """
+                INSERT INTO runs (task_id, task_name, trigger_type, urls_json, status, created_at)
+                VALUES (?, 'Twitter task', 'manual', ?, 'failed', ?)
+                """,
+                (task_id, '{invalid json', now),
+            )
+
+        health = compute_sites_health(
+            self.db, load_global_config(self.db), get_app_settings(self.db)
+        )
+        self.assertIsInstance(health, list)
 
     def test_parse_gallery_dl_k_and_global_events(self) -> None:
         sample_k = (

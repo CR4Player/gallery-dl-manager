@@ -84,6 +84,21 @@ class NotifierTests(unittest.TestCase):
                 self.assertEqual(len(sent_calls), 2)
                 self.assertIn("恢复正常", sent_calls[1][1]["title"])
 
+                r4 = notifier.notify_run_finished(
+                    db,
+                    run_id=4,
+                    task_id=10,
+                    task_name="Twitter",
+                    status="failed",
+                    previous_status="success",
+                    error_category="runtime_error",
+                    error_summary="connection lost again",
+                    downloaded_count=0,
+                    duration_sec=3.0,
+                )
+                self.assertEqual(len(r4), 1)
+                self.assertEqual(len(sent_calls), 3)
+
     def test_dynamic_channels_migration_and_multi_dispatch(self):
         with tempfile.TemporaryDirectory() as td:
             db = Database(Path(td) / "app.db")

@@ -30,7 +30,12 @@ SYNC_TOKEN_SETTING_KEY = "twitter_sync_token"
 # ASCII-only ETag computation for the whole profile (B-M10).
 TWEET_ID_RE = re.compile(r"^[0-9]{5,25}$")
 ARCHIVE_TWITTER_RE = re.compile(r"^twitter[_-]?([0-9]{10,25})(?:_|$)")
-DISK_TWEET_ID_RE = re.compile(r"(?<![0-9])([0-9]{15,20})(?![0-9])")
+# gallery-dl's default Twitter filename is `{tweet_id}_{num}.{extension}`.
+# Also accept the project's established `[date] <tweet_id>_p<num>` format.
+# Anchoring the ID at the start avoids treating arbitrary numeric filename fields as IDs.
+DISK_TWEET_ID_RE = re.compile(
+    r"^(?:\[[^\]]+\]\s*)?([0-9]{15,20})_(?:p)?[0-9]{1,3}(?=\.|\s|$)"
+)
 LIKE_JS_PREFIX_RE = re.compile(r"^\s*window\.YTD\.[^=]*=\s*", re.IGNORECASE)
 STATUS_URL_RE = re.compile(r"/status/([0-9]{5,25})")
 JSON_TWEET_ID_RE = re.compile(r'"tweetId"\s*:\s*"([0-9]{5,25})"')
@@ -203,8 +208,9 @@ def scan_twitter_disk_dir(
         _ = root
         for fname in files:
             scanned_files += 1
-            for m in DISK_TWEET_ID_RE.finditer(fname):
-                found_ids.add(m.group(1))
+            match = DISK_TWEET_ID_RE.match(fname)
+            if match:
+                found_ids.add(match.group(1))
 
     if not found_ids:
         return {"profile_id": target_pid, "scanned_files": scanned_files, "found_ids": 0, "inserted": 0}

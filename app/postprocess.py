@@ -129,7 +129,8 @@ def process_file(path: Path, raw_date: str | None, extra_args: list[str] | None 
                 print(f"[postprocess][ok] exiftool ({kind}) {path}", flush=True)
             else:
                 status = "warn"
-                msg = (res.stderr or res.stdout or f"exit={res.returncode}").strip().splitlines()[0]
+                output_lines = (res.stderr or res.stdout or "").strip().splitlines()
+                msg = output_lines[0] if output_lines else f"exit={res.returncode}"
                 print(f"[postprocess][warn] exiftool 写入失败 ({msg}): {path}", flush=True)
         except Exception as exc:
             status = "warn"

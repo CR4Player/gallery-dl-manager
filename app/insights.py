@@ -20,6 +20,7 @@ from app.config_manager import (
     get_download_dir,
     get_inputs_dir,
     get_site_icon_configs,
+    is_sensitive_config_key,
     load_global_config,
     redact_text,
     resolve_archive_path,
@@ -62,19 +63,6 @@ SITE_DOMAINS: dict[str, list[str]] = {
 
 _DATE_KEY_RE = re.compile(r"(date|time|created|posted|published|updated)", re.IGNORECASE)
 _ISO_SAMPLE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2})?")
-_SECRET_KEY_NAMES = {
-    "password",
-    "api-key",
-    "api_key",
-    "token",
-    "secret",
-    "authorization",
-    "access-token",
-    "refresh-token",
-    "client-secret",
-}
-
-
 def get_site_domains(site: str) -> list[str]:
     """Return known domains for a gallery-dl extractor key."""
     key = site.strip().lower()
@@ -198,6 +186,19 @@ def match_sites(
     return matched
 
 
+def parse_urls_json(raw: Any) -> list[str]:
+    """Return a validated URL list from persisted JSON, tolerating damaged legacy rows."""
+    if not raw:
+        return []
+    try:
+        value = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else raw
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str) and item.strip()]
+
+
 def fetch_tasks_recent_statuses(db: Database, limit_per_task: int = 10) -> dict[int, list[dict[str, Any]]]:
     """Return up to `limit_per_task` recent runs per task in chronological order (oldest -> newest)."""
     lim = max(1, int(limit_per_task))
@@ -253,7 +254,7 @@ def compute_task_detail(
     durations = [float(r["duration_sec"]) for r in recent_rows if r["duration_sec"] is not None]
     total_downloaded = sum(int(r["downloaded_count"] or 0) for r in recent_rows)
 
-    urls = json.loads(task_row["urls_json"]) if task_row["urls_json"] else []
+    urls = parse_urls_json(task_row["urls_json"])
     input_file = task_row["input_file"] if "input_file" in task_row.keys() else ""
     sites = match_sites(urls, known_sites=known_sites, input_file=input_file or "")
 
@@ -356,7 +357,7 @@ def compute_sites_health(
         return by_site[site_key]
 
     for tr in task_rows:
-        urls = json.loads(tr["urls_json"]) if tr["urls_json"] else []
+        urls = parse_urls_json(tr["urls_json"])
         inp = tr["input_file"] if "input_file" in tr.keys() else ""
         matched = match_sites(urls, known_sites=known_sites, input_file=inp or "")
         for s_key in matched:
@@ -368,7 +369,7 @@ def compute_sites_health(
 
     latest_finished_status: dict[str, str] = {}
     for rr in run_rows:
-        urls = json.loads(rr["urls_json"]) if rr["urls_json"] else []
+        urls = parse_urls_json(rr["urls_json"])
         matched = match_sites(urls, known_sites=known_sites)
         ts = str(rr["finished_at"] or rr["started_at"] or rr["created_at"] or "")
         status = str(rr["status"])
@@ -430,7 +431,7 @@ def compute_profiles_overview(
     known_sites = list({p["site"] for p in profiles})
     tasks_by_pid: dict[int, list[tuple[int, str]]] = {}
     for tr in task_rows:
-        urls = json.loads(tr["urls_json"]) if tr["urls_json"] else []
+        urls = parse_urls_json(tr["urls_json"])
         tkeys = tr.keys()
         inp = tr["input_file"] if "input_file" in tkeys else ""
         sp_map = parse_site_profiles_map(tr["site_profiles_json"]) if "site_profiles_json" in tkeys else {}
@@ -523,7 +524,7 @@ def redact_config_for_preview(conf: dict[str, Any], extra_secrets: list[str] | N
                 lk = str(k).lower()
                 if lk == "cookies" and isinstance(v, dict):
                     node[k] = {ck: "[REDACTED]" for ck in v.keys()}
-                elif lk in _SECRET_KEY_NAMES and isinstance(v, str) and v:
+                elif is_sensitive_config_key(lk) and isinstance(v, str) and v:
                     node[k] = "[REDACTED]"
                 elif lk == "proxy" and isinstance(v, str) and v:
                     node[k] = _mask_proxy_credentials(v)
@@ -579,7 +580,7 @@ def compute_effective_config(db: Database, body: dict[str, Any]) -> dict[str, An
             tkeys = trow.keys()
             opts.update(
                 {
-                    "urls": json.loads(trow["urls_json"]) if trow["urls_json"] else [],
+                    "urls": parse_urls_json(trow["urls_json"]),
                     "input_file": trow["input_file"] if "input_file" in tkeys else "",
                     "proxy_mode": trow["proxy_mode"],
                     "proxy_url": trow["proxy_url"],

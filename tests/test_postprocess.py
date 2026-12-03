@@ -42,7 +42,7 @@ class PostprocessTests(unittest.TestCase):
 
             class FakeRes:
                 returncode = 1
-                stderr = "Warning: Bad format"
+                stderr = "   "
                 stdout = ""
 
             with patch("app.postprocess.subprocess.run", return_value=FakeRes()):

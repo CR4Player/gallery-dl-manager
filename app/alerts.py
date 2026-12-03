@@ -13,24 +13,37 @@ def list_alerts(db: Database, limit: int = 50) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
 
     with db.session() as conn:
-        state_rows = conn.execute(
-            "SELECT alert_key, read_at, dismissed_at FROM alert_states"
-        ).fetchall()
-        states = {
-            str(r["alert_key"]): {
-                "read": bool(r["read_at"]),
-                "dismissed": bool(r["dismissed_at"]),
-            }
-            for r in state_rows
-        }
-
+        counts = conn.execute(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM runs r
+                 LEFT JOIN alert_states s ON s.alert_key = 'run:' || r.id
+                 WHERE r.status IN ('failed', 'auth_error', 'partial')
+                   AND COALESCE(s.dismissed_at, '') = '')
+                +
+                (SELECT COUNT(*) FROM notification_logs n
+                 LEFT JOIN alert_states s ON s.alert_key = 'notif:' || n.id
+                 WHERE n.status != 'sent' AND COALESCE(s.dismissed_at, '') = '') AS total,
+                (SELECT COUNT(*) FROM runs r
+                 LEFT JOIN alert_states s ON s.alert_key = 'run:' || r.id
+                 WHERE r.status IN ('failed', 'auth_error', 'partial')
+                   AND COALESCE(s.dismissed_at, '') = '' AND COALESCE(s.read_at, '') = '')
+                +
+                (SELECT COUNT(*) FROM notification_logs n
+                 LEFT JOIN alert_states s ON s.alert_key = 'notif:' || n.id
+                 WHERE n.status != 'sent' AND COALESCE(s.dismissed_at, '') = ''
+                   AND COALESCE(s.read_at, '') = '') AS unread_count
+            """
+        ).fetchone()
         run_rows = conn.execute(
             """
-            SELECT id, task_name, status, error_summary, error_category,
-                   COALESCE(finished_at, created_at) AS ts
-            FROM runs
-            WHERE status IN ('failed', 'auth_error', 'partial')
-            ORDER BY id DESC
+            SELECT r.id, r.task_name, r.status, r.error_summary, r.error_category,
+                   COALESCE(r.finished_at, r.created_at) AS ts, s.read_at
+            FROM runs r
+            LEFT JOIN alert_states s ON s.alert_key = 'run:' || r.id
+            WHERE r.status IN ('failed', 'auth_error', 'partial')
+              AND COALESCE(s.dismissed_at, '') = ''
+            ORDER BY r.id DESC
             LIMIT ?
             """,
             (fetch_limit,),
@@ -38,19 +51,17 @@ def list_alerts(db: Database, limit: int = 50) -> dict[str, Any]:
 
         notif_rows = conn.execute(
             """
-            SELECT id, run_id, channel, status, detail, created_at
-            FROM notification_logs
-            WHERE status != 'sent'
-            ORDER BY id DESC
+            SELECT n.id, n.run_id, n.channel, n.status, n.detail, n.created_at, s.read_at
+            FROM notification_logs n
+            LEFT JOIN alert_states s ON s.alert_key = 'notif:' || n.id
+            WHERE n.status != 'sent' AND COALESCE(s.dismissed_at, '') = ''
+            ORDER BY n.id DESC
             LIMIT 20
             """
         ).fetchall()
 
     for r in run_rows:
         key = f"run:{r['id']}"
-        st = states.get(key, {})
-        if st.get("dismissed"):
-            continue
         items.append(
             {
                 "alert_key": key,
@@ -61,15 +72,12 @@ def list_alerts(db: Database, limit: int = 50) -> dict[str, Any]:
                 "run_id": int(r["id"]),
                 "target_view": "runs",
                 "created_at": str(r["ts"] or ""),
-                "read": bool(st.get("read", False)),
+                "read": bool(r["read_at"]),
             }
         )
 
     for n in notif_rows:
         key = f"notif:{n['id']}"
-        st = states.get(key, {})
-        if st.get("dismissed"):
-            continue
         run_id = int(n["run_id"]) if n["run_id"] is not None else None
         items.append(
             {
@@ -81,14 +89,31 @@ def list_alerts(db: Database, limit: int = 50) -> dict[str, Any]:
                 "run_id": run_id,
                 "target_view": "runs" if run_id is not None else "notifications",
                 "created_at": str(n["created_at"] or ""),
-                "read": bool(st.get("read", False)),
+                "read": bool(n["read_at"]),
             }
         )
 
     items.sort(key=lambda x: x["created_at"], reverse=True)
     items = items[:fetch_limit]
-    unread_count = sum(1 for item in items if not item["read"])
-    return {"unread_count": unread_count, "total": len(items), "items": items}
+    return {"unread_count": int(counts["unread_count"]), "total": int(counts["total"]), "items": items}
+
+
+def _active_alert_keys(conn: Any, unread_only: bool = False) -> list[str]:
+    """Fetch every current alert key for bulk read or dismiss actions."""
+    unread_clause = "AND COALESCE(s.read_at, '') = ''" if unread_only else ""
+    rows = conn.execute(
+        f"""
+        SELECT 'run:' || r.id AS alert_key
+        FROM runs r LEFT JOIN alert_states s ON s.alert_key = 'run:' || r.id
+        WHERE r.status IN ('failed', 'auth_error', 'partial')
+          AND COALESCE(s.dismissed_at, '') = '' {unread_clause}
+        UNION ALL
+        SELECT 'notif:' || n.id AS alert_key
+        FROM notification_logs n LEFT JOIN alert_states s ON s.alert_key = 'notif:' || n.id
+        WHERE n.status != 'sent' AND COALESCE(s.dismissed_at, '') = '' {unread_clause}
+        """
+    ).fetchall()
+    return [str(row["alert_key"]) for row in rows]
 
 
 def mark_alerts_read(
@@ -98,18 +123,10 @@ def mark_alerts_read(
 ) -> int:
     """Mark one alert or all currently active alerts as read."""
     now = utc_now_iso()
-    keys: list[str]
-    if mark_all:
-        keys = [item["alert_key"] for item in list_alerts(db, limit=200)["items"] if not item["read"]]
-    elif alert_key and str(alert_key).strip():
-        keys = [str(alert_key).strip()]
-    else:
-        return 0
-
-    if not keys:
-        return 0
-
     with db.session() as conn:
+        keys = _active_alert_keys(conn, unread_only=True) if mark_all else ([str(alert_key).strip()] if alert_key and str(alert_key).strip() else [])
+        if not keys:
+            return 0
         conn.executemany(
             """
             INSERT INTO alert_states (alert_key, read_at, dismissed_at)
@@ -129,18 +146,10 @@ def clear_alerts(
 ) -> int:
     """Dismiss one alert or all active alerts from the alert center (keeps underlying run logs)."""
     now = utc_now_iso()
-    keys: list[str]
-    if clear_all:
-        keys = [item["alert_key"] for item in list_alerts(db, limit=200)["items"]]
-    elif alert_key and str(alert_key).strip():
-        keys = [str(alert_key).strip()]
-    else:
-        return 0
-
-    if not keys:
-        return 0
-
     with db.session() as conn:
+        keys = _active_alert_keys(conn) if clear_all else ([str(alert_key).strip()] if alert_key and str(alert_key).strip() else [])
+        if not keys:
+            return 0
         conn.executemany(
             """
             INSERT INTO alert_states (alert_key, read_at, dismissed_at)
