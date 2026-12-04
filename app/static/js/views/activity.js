@@ -13,7 +13,7 @@ import {
   SITE_LABELS,
 } from "../util.js";
 import { navigate } from "../router.js";
-import { pageHead, cardHead, statCard, infoBar, emptyState } from "../ui.js";
+import { pageHead, cardHead, statCard, emptyState } from "../ui.js";
 import { icon } from "../icons.js";
 
 export async function renderActivity(container, _route, ctx) {
@@ -59,52 +59,6 @@ export async function renderActivity(container, _route, ctx) {
         ],
       })
     );
-
-    if (dash?.legacy_import_notice) {
-      page.appendChild(
-        infoBar({
-          tone: "warn",
-          title: "已导入初始定时任务（默认暂停）",
-          body: "为避免与旧容器同时争抢 Cookie 或写入目录，导入的任务默认处于暂停状态；确认旧容器已停用后可一键启用。",
-          actions: [
-            el(
-              "button",
-              {
-                type: "button",
-                class: "fl-btn accent sm",
-                onClick: async () => {
-                  try {
-                    await api.post("/api/tasks/enable-all", {});
-                    toast("已启用全部定时任务");
-                    await ctx?.refreshHeader?.();
-                    loadAndRender();
-                  } catch (err) {
-                    toast(`启用失败：${err.message}`, "danger");
-                  }
-                },
-              },
-              "一键启用全部"
-            ),
-            el(
-              "button",
-              {
-                type: "button",
-                class: "fl-btn subtle sm",
-                onClick: async () => {
-                  try {
-                    await api.post("/api/tasks/dismiss-import-notice", {});
-                    loadAndRender();
-                  } catch (err) {
-                    toast(`操作失败：${err.message}`, "danger");
-                  }
-                },
-              },
-              "知道了"
-            ),
-          ],
-        })
-      );
-    }
 
     const runningCount = stats.running_count ?? healthRes?.running_count ?? 0;
     const queuedCount = stats.queued_count ?? healthRes?.queued_count ?? 0;

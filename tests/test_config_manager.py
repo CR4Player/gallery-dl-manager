@@ -21,7 +21,7 @@ from app.db import Database
 
 
 class ConfigManagerTests(unittest.TestCase):
-    def test_import_legacy_strips_windows_hooks_and_seeds_disabled_tasks(self):
+    def test_import_legacy_strips_windows_hooks(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             db = Database(root / "app.db")
@@ -47,7 +47,7 @@ class ConfigManagerTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            changed = import_legacy_if_needed(db, legacy_path=legacy, import_tasks_enabled=False)
+            changed = import_legacy_if_needed(db, legacy_path=legacy)
             self.assertTrue(changed)
             conf = load_global_config(db)
             self.assertNotIn("postprocessors", conf["extractor"]["twitter"])
@@ -55,13 +55,13 @@ class ConfigManagerTests(unittest.TestCase):
             self.assertEqual(conf["output"]["mode"], "pipe")
             self.assertFalse(conf["output"]["shorten"])
 
+            # No placeholder tasks are seeded any more; a fresh install starts empty.
             with db.session() as conn:
                 tasks = conn.execute("SELECT * FROM tasks ORDER BY id").fetchall()
-                self.assertEqual(len(tasks), 3)
-                self.assertTrue(all(t["enabled"] == 0 for t in tasks))
+                self.assertEqual(len(tasks), 0)
 
             # Second call is a no-op
-            self.assertFalse(import_legacy_if_needed(db, legacy_path=legacy, import_tasks_enabled=True))
+            self.assertFalse(import_legacy_if_needed(db, legacy_path=legacy))
 
     def test_parse_cookies_input_formats(self):
         # JSON dict
@@ -230,7 +230,7 @@ class ConfigManagerTests(unittest.TestCase):
             bad_legacy = root / "broken.conf"
             bad_legacy.write_text("{not valid json!!!", encoding="utf-8")
 
-            changed = import_legacy_if_needed(db, legacy_path=bad_legacy, import_tasks_enabled=False)
+            changed = import_legacy_if_needed(db, legacy_path=bad_legacy)
             self.assertFalse(changed)
             conf = load_global_config(db)
             self.assertIn("extractor", conf)

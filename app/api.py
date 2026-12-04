@@ -714,7 +714,6 @@ def create_app(db: Database | None = None) -> Starlette:
         return JSONResponse(
             {
                 "scheduler_paused": settings["scheduler_paused"],
-                "legacy_import_notice": database.get_setting("legacy_import_notice") == "1",
                 "unread_alerts_count": alert_summary["unread_count"],
                 "stats": {
                     "today_downloaded": int(today_dl),
@@ -1106,8 +1105,6 @@ def create_app(db: Database | None = None) -> Starlette:
             new_val = 0 if row["enabled"] else 1
             conn.execute("UPDATE tasks SET enabled = ?, updated_at = ? WHERE id = ?", (new_val, utc_now_iso(), task_id))
             updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-        if new_val == 1:
-            database.delete_setting("legacy_import_notice")
         manager.emit_global({"type": "tasks_changed"})
         return JSONResponse({"task": _task_row_to_dict(updated)})
 
@@ -1116,7 +1113,6 @@ def create_app(db: Database | None = None) -> Starlette:
             return err
         with database.session() as conn:
             conn.execute("UPDATE tasks SET enabled = 1, updated_at = ?", (utc_now_iso(),))
-        database.delete_setting("legacy_import_notice")
         manager.emit_global({"type": "tasks_changed"})
         return JSONResponse({"ok": True})
 
@@ -1175,15 +1171,8 @@ def create_app(db: Database | None = None) -> Starlette:
             manager._emit_run_event(run_id, {"type": "done", "status": "cancelled"})
             manager.emit_global({"type": "run_finished", "run_id": run_id, "status": "cancelled"})
         if action == "enable":
-            database.delete_setting("legacy_import_notice")
-        manager.emit_global({"type": "tasks_changed"})
+            manager.emit_global({"type": "tasks_changed"})
         return JSONResponse({"ok": True, "affected": cur.rowcount})
-
-    async def api_tasks_dismiss_notice(request: Request) -> Response:
-        if err := _guard_api(request):
-            return err
-        database.delete_setting("legacy_import_notice")
-        return JSONResponse({"ok": True})
 
     async def api_cron_preview(request: Request) -> Response:
         if err := _guard_api(request):
@@ -2570,7 +2559,6 @@ def create_app(db: Database | None = None) -> Starlette:
         Route("/api/tasks", api_tasks_create, methods=["POST"]),
         Route("/api/tasks/enable-all", api_tasks_enable_all, methods=["POST"]),
         Route("/api/tasks/batch", api_tasks_batch, methods=["POST"]),
-        Route("/api/tasks/dismiss-import-notice", api_tasks_dismiss_notice, methods=["POST"]),
         Route("/api/tasks/{task_id:int}", api_tasks_detail, methods=["GET"]),
         Route("/api/tasks/{task_id:int}", api_tasks_update, methods=["PUT"]),
         Route("/api/tasks/{task_id:int}", api_tasks_delete, methods=["DELETE"]),

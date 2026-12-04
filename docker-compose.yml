@@ -10,7 +10,6 @@ services:
     user: "${PUID:-1026}:${PGID:-100}"
     environment:
       TZ: ${TZ:-Asia/Shanghai}
-      IMPORT_TASKS_ENABLED: ${IMPORT_TASKS_ENABLED:-false}
       WEB_AUTH_DISABLED: ${WEB_AUTH_DISABLED:-false}
       WEB_COOKIE_SECURE: ${WEB_COOKIE_SECURE:-0}
       ALLOWED_HOSTS: "${ALLOWED_HOSTS:-}"

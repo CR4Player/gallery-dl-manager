@@ -18,24 +18,6 @@ from app.db import Database, get_data_dir, utc_now_iso
 POSTPROCESS_MARKER = "/app/app/postprocess.py"
 DEFAULT_DATE_TEMPLATE = "{date:%Y-%m-%dT%H:%M:%S}"
 
-LEGACY_SEED_TASKS = [
-    {
-        "name": "Bluesky 点赞",
-        "urls": ["https://bsky.app/profile/example.bsky.social"],
-        "cron_expr": "0 */6 * * *",
-    },
-    {
-        "name": "Rule34 收藏",
-        "urls": ["https://rule34.xxx/index.php?page=favorites&s=view&id=123456"],
-        "cron_expr": "0 */6 * * *",
-    },
-    {
-        "name": "Twitter 点赞",
-        "urls": ["https://x.com/example/likes"],
-        "cron_expr": "0 */6 * * *",
-    },
-]
-
 DEFAULT_GLOBAL_SETTINGS = {
     "global_proxy": "",
     "max_concurrency": 1,
@@ -509,14 +491,10 @@ def get_app_settings(db: Database) -> dict[str, Any]:
 def import_legacy_if_needed(
     db: Database,
     legacy_path: Path | None = None,
-    import_tasks_enabled: bool | None = None,
 ) -> bool:
-    """Import legacy gallery-dl.conf and seed the 3 existing scheduled tasks once."""
+    """First-run bootstrap: import a legacy gallery-dl.conf once and write default settings."""
     if db.get_setting("legacy_imported") == "1":
         return False
-
-    if import_tasks_enabled is None:
-        import_tasks_enabled = os.environ.get("IMPORT_TASKS_ENABLED", "false").strip().lower() == "true"
 
     path = legacy_path if legacy_path is not None else get_legacy_conf_path()
     imported_any = False
@@ -547,34 +525,7 @@ def import_legacy_if_needed(
     if not db.get_setting("log_retention_days"):
         db.set_setting("log_retention_days", "30")
 
-    with db.session() as conn:
-        existing_count = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
-        if existing_count == 0:
-            now = utc_now_iso()
-            enabled_val = 1 if import_tasks_enabled else 0
-            for item in LEGACY_SEED_TASKS:
-                conn.execute(
-                    """
-                    INSERT INTO tasks (
-                        name, urls_json, enabled, cron_expr, proxy_mode, proxy_url,
-                        subdir, skip_mode, extra_args, use_archive, postprocess_mode,
-                        notes, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, 'inherit', '', '', '', '', 0, 'inherit', ?, ?, ?)
-                    """,
-                    (
-                        item["name"],
-                        json.dumps(item["urls"], ensure_ascii=False),
-                        enabled_val,
-                        item["cron_expr"],
-                        "从原 gallery-dl 容器自动导入",
-                        now,
-                        now,
-                    ),
-                )
-
     db.set_setting("legacy_imported", "1")
-    if not import_tasks_enabled:
-        db.set_setting("legacy_import_notice", "1")
     return imported_any
 
 
