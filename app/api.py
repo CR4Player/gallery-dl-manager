@@ -76,7 +76,6 @@ from app.site_profiles import (
     list_site_profiles,
     parse_dedup_profile_ids,
     parse_site_profiles_map,
-    sync_legacy_site_to_default_profile,
     update_site_profile,
 )
 from app.site_schema import get_site_schema, list_site_catalog, list_site_schemas
@@ -1102,14 +1101,6 @@ def create_app(db: Database | None = None) -> Starlette:
         manager.emit_global({"type": "tasks_changed"})
         return JSONResponse({"task": _task_row_to_dict(updated)})
 
-    async def api_tasks_enable_all(request: Request) -> Response:
-        if err := _guard_api(request):
-            return err
-        with database.session() as conn:
-            conn.execute("UPDATE tasks SET enabled = 1, updated_at = ?", (utc_now_iso(),))
-        manager.emit_global({"type": "tasks_changed"})
-        return JSONResponse({"ok": True})
-
     async def api_tasks_batch(request: Request) -> Response:
         if err := _guard_api(request):
             return err
@@ -1423,14 +1414,9 @@ def create_app(db: Database | None = None) -> Starlette:
     async def api_config_overview(request: Request) -> Response:
         if err := _guard_api(request):
             return err
-        ensure_site_profiles_migrated(database)
         settings = get_app_settings(database)
         conf = load_global_config(database)
-        sites = summarize_sites(
-            conf,
-            settings["postprocess_default_sites"],
-            settings.get("postprocess_site_configs"),
-        )
+        sites = summarize_sites(list_site_profiles(database))
         with database.session() as conn:
             snaps = conn.execute(
                 "SELECT id, created_at, note FROM config_snapshots ORDER BY id DESC LIMIT 15"
@@ -2549,7 +2535,6 @@ def create_app(db: Database | None = None) -> Starlette:
         Route("/api/download", api_download, methods=["POST"]),
         Route("/api/tasks", api_tasks_list, methods=["GET"]),
         Route("/api/tasks", api_tasks_create, methods=["POST"]),
-        Route("/api/tasks/enable-all", api_tasks_enable_all, methods=["POST"]),
         Route("/api/tasks/batch", api_tasks_batch, methods=["POST"]),
         Route("/api/tasks/{task_id:int}", api_tasks_detail, methods=["GET"]),
         Route("/api/tasks/{task_id:int}", api_tasks_update, methods=["PUT"]),

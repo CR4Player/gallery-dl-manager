@@ -643,44 +643,6 @@ def is_sensitive_config_key(key: str, parent_key: str = "") -> bool:
     )
 
 
-def mask_config_secrets(conf: dict[str, Any]) -> dict[str, Any]:
-    """Copy of the gallery-dl config with secret values (SENSITIVE_KEYS and cookies) replaced by MASKED_SECRET."""
-
-    def walk(node: Any, parent_key: str = "") -> Any:
-        if isinstance(node, dict):
-            out: dict[str, Any] = {}
-            for k, v in node.items():
-                if is_sensitive_config_key(str(k), parent_key) and isinstance(v, (str, int)) and not isinstance(v, bool) and str(v) != "":
-                    out[k] = MASKED_SECRET
-                else:
-                    out[k] = walk(v, str(k).lower())
-            return out
-        if isinstance(node, list):
-            return [walk(item, parent_key) for item in node]
-        return node
-
-    return walk(conf)
-
-
-def restore_masked_secrets(new_conf: dict[str, Any], current_conf: dict[str, Any]) -> dict[str, Any]:
-    """Replace MASKED_SECRET placeholders in `new_conf` with the value at the same path in `current_conf`."""
-
-    def walk(node: Any, cur: Any, path: str) -> Any:
-        if isinstance(node, dict):
-            cur_d = cur if isinstance(cur, dict) else {}
-            return {k: walk(v, cur_d.get(k), f"{path}.{k}" if path else str(k)) for k, v in node.items()}
-        if isinstance(node, list):
-            cur_l = cur if isinstance(cur, list) else []
-            return [walk(v, cur_l[i] if i < len(cur_l) else None, f"{path}[{i}]") for i, v in enumerate(node)]
-        if node == MASKED_SECRET:
-            if cur is None or cur == MASKED_SECRET or isinstance(cur, (dict, list)):
-                raise ValueError(f"{path} 是隐藏占位符，但当前配置里没有对应的原值，请填写实际值")
-            return cur
-        return node
-
-    return walk(new_conf, current_conf, "")
-
-
 def redact_text(text: str, secret_values: list[str]) -> str:
     out = text
     for s in secret_values:
@@ -689,52 +651,33 @@ def redact_text(text: str, secret_values: list[str]) -> str:
     return out
 
 
-def summarize_sites(
-    conf: dict[str, Any],
-    postprocess_default_sites: list[str],
-    postprocess_site_configs: dict[str, dict[str, Any]] | None = None,
-) -> list[dict[str, Any]]:
-    """Build masked site configuration summary for UI."""
-    extractor = conf.get("extractor", {})
-    if not isinstance(extractor, dict):
-        return []
-    site_cfgs = postprocess_site_configs or {}
-    summaries = []
-    for key, val in extractor.items():
-        if not isinstance(val, dict):
+def summarize_sites(profiles: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build the site configuration summary for the UI from site profiles.
+
+    Site profiles are the single source of truth for per-site configuration, so this only
+    re-shapes the default profile of each site into the flat rows the site views render.
+    """
+    default_by_site: dict[str, dict[str, Any]] = {}
+    for prof in profiles:
+        site_key = str(prof.get("site", "")).strip().lower()
+        if not site_key:
             continue
-        cookies = val.get("cookies") if isinstance(val.get("cookies"), dict) else {}
-        auth_fields = []
-        for field in ("username", "password", "api-key", "user-id", "refresh-token", "browser", "user-agent"):
-            if field in val and val[field] not in (None, ""):
-                if field in ("password", "api-key", "refresh-token"):
-                    auth_fields.append({"key": field, "masked": _mask_value(str(val[field]))})
-                else:
-                    auth_fields.append({"key": field, "masked": str(val[field])})
-        pp_cfg = _normalize_site_pp_cfg(site_cfgs.get(key), enabled_default=(key in postprocess_default_sites))
-        if key in postprocess_default_sites:
-            pp_cfg["enabled"] = True
-        pp_preview = (
-            describe_postprocess_preview(
-                mode=pp_cfg["mode"],
-                date_template=pp_cfg["date_template"],
-                extra_args=pp_cfg["extra_args"],
-                custom_command=pp_cfg["custom_command"],
-            )
-            if pp_cfg["enabled"]
-            else describe_postprocess_preview(mode="disabled")
-        )
+        if site_key not in default_by_site or prof.get("is_default"):
+            default_by_site[site_key] = prof
+    summaries = []
+    for key in sorted(default_by_site):
+        prof = default_by_site[key]
         summaries.append(
             {
                 "site": key,
-                "cookie_count": len(cookies),
-                "cookie_keys": list(cookies.keys()),
-                "auth_fields": auth_fields,
-                "skip": val.get("skip", ""),
-                "filename": val.get("filename", ""),
-                "postprocess_enabled": pp_cfg["enabled"],
-                "postprocess_config": pp_cfg,
-                "postprocess_preview": pp_preview,
+                "cookie_count": int(prof.get("cookie_count", 0)),
+                "cookie_keys": list(prof.get("cookie_keys") or []),
+                "auth_fields": list(prof.get("auth_fields") or []),
+                "skip": prof.get("skip", ""),
+                "filename": prof.get("filename", ""),
+                "postprocess_enabled": bool(prof.get("postprocess_enabled")),
+                "postprocess_config": prof.get("postprocess_config") or _normalize_site_pp_cfg({}),
+                "postprocess_preview": prof.get("postprocess_preview") or describe_postprocess_preview(mode="disabled"),
             }
         )
     return summaries

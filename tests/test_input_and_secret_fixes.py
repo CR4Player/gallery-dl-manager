@@ -10,10 +10,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from app import notifier
-from app.config_manager import MASKED_SECRET, load_global_config, save_global_config
+from app.config_manager import load_global_config, save_global_config
 from app.db import Database, utc_now_iso
 from app.runner import TaskManager
-from app.site_profiles import get_default_site_profile, sync_all_legacy_sites_to_profiles
+from app.site_profiles import get_default_site_profile, list_site_profiles, update_site_profile
 from app.twitter_likes import _compute_etag, parse_like_js_content, update_browser_ids
 from test_api_fixes import asgi_request
 
@@ -280,30 +280,49 @@ class WriteOnlySecretTests(_EnvTestCase):
         self.assertEqual(now["extractor"]["pixiv"]["refresh-token"], "PIXIVREFRESH")
 
 
-class ProfileSyncKeepsHistoryTests(_EnvTestCase):
-    def test_site_missing_from_raw_json_keeps_profile_and_liked_ids(self) -> None:
-        """B-M8: restoring a snapshot without a twitter section deleted the profile and its liked IDs."""
+class DefaultProfileIsSourceOfTruthTests(_EnvTestCase):
+    def test_profile_edits_do_not_write_back_to_legacy_extractor(self) -> None:
+        """Site profiles are the single source of truth: editing one must not mutate global_config_json."""
         save_global_config(self.db, {"extractor": {"twitter": {"retweets": False}}}, note="seed")
-        sync_all_legacy_sites_to_profiles(self.db)
+        prof = get_default_site_profile(self.db, "twitter")
+        self.assertIsNotNone(prof)
+
+        update_site_profile(self.db, prof["id"], config={"retweets": True})
+
+        legacy = load_global_config(self.db).get("extractor", {}).get("twitter", {})
+        self.assertEqual(legacy, {"retweets": False})
+
+    def test_profile_survives_legacy_extractor_edit_and_keeps_liked_ids(self) -> None:
+        """Rewriting the legacy extractor must not touch existing profiles or their liked-tweet history."""
+        save_global_config(self.db, {"extractor": {"twitter": {"retweets": False}}}, note="seed")
         prof = get_default_site_profile(self.db, "twitter")
         self.assertIsNotNone(prof)
         update_browser_ids(self.db, add_ids=["1234567890123456789"], profile_id=prof["id"])
 
         save_global_config(self.db, {"extractor": {}}, note="old snapshot")
-        sync_all_legacy_sites_to_profiles(self.db)
+
         kept = get_default_site_profile(self.db, "twitter")
         self.assertEqual(kept["id"], prof["id"])
-        self.assertEqual(kept["config"], {})
+        self.assertEqual(kept["config"], {"retweets": False})
         with self.db.session() as conn:
             n = conn.execute(
                 "SELECT COUNT(*) FROM twitter_profile_liked_ids WHERE profile_id = ?", (prof["id"],)
             ).fetchone()[0]
         self.assertEqual(n, 1)
 
-        save_global_config(self.db, {"extractor": {"twitter": {"retweets": True}}}, note="re-add")
-        sync_all_legacy_sites_to_profiles(self.db)
-        again = get_default_site_profile(self.db, "twitter")
-        self.assertEqual((again["id"], again["config"]), (prof["id"], {"retweets": True}))
+    def test_migration_seeds_profiles_once_from_legacy_extractor(self) -> None:
+        """The one-time migration still bootstraps profiles from a legacy extractor blob."""
+        save_global_config(self.db, {"extractor": {"twitter": {"retweets": False}}}, note="seed")
+        sites = [p["site"] for p in list_site_profiles(self.db)]
+        self.assertIn("twitter", sites)
+
+        save_global_config(
+            self.db,
+            {"extractor": {"twitter": {"retweets": True}, "rule34": {"api-key": "k"}}},
+            note="late addition",
+        )
+        sites_after = [p["site"] for p in list_site_profiles(self.db)]
+        self.assertNotIn("rule34", sites_after)
 
 
 class _FakeResp:

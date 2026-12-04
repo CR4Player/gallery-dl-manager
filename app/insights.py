@@ -19,7 +19,6 @@ from app.config_manager import (
     get_app_settings,
     get_download_dir,
     get_inputs_dir,
-    get_site_icon_configs,
     is_sensitive_config_key,
     load_global_config,
     redact_text,
@@ -272,12 +271,13 @@ def compute_sites_health(
     settings: dict[str, Any],
 ) -> list[dict[str, Any]]:
     """Aggregate site credential configuration, task usage, and run health across recent history."""
-    summaries = summarize_sites(
-        conf,
-        settings["postprocess_default_sites"],
-        settings.get("postprocess_site_configs"),
-    )
-    icon_cfgs = get_site_icon_configs(db)
+    profiles = list_site_profiles(db)
+    summaries = summarize_sites(profiles)
+    icon_cfgs = {
+        str(p.get("site", "")).strip().lower(): p.get("icon_config")
+        for p in profiles
+        if p.get("is_default") and p.get("icon_config")
+    }
     by_site: dict[str, dict[str, Any]] = {}
     for s in summaries:
         site_key = str(s["site"])

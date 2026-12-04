@@ -19,9 +19,6 @@ from app.config_manager import (
     get_postprocess_site_configs,
     get_site_icon_configs,
     load_global_config,
-    save_global_config,
-    save_postprocess_site_configs,
-    save_site_icon_configs,
     validate_archive_name,
 )
 from app.db import Database, utc_now_iso
@@ -331,120 +328,6 @@ def get_default_site_profile(db: Database, site: str) -> dict[str, Any] | None:
     return _profile_row_to_dict(row) if row is not None else None
 
 
-def sync_site_profile_to_legacy(db: Database, site: str, *, note: str = "") -> None:
-    """Keep global_config_json / postprocess_site_configs / site_icon_configs mirrored to default profile."""
-    clean_site = site.strip().lower()
-    if not clean_site:
-        return
-    default_prof = get_default_site_profile(db, clean_site)
-
-    conf = load_global_config(db)
-    extractor = conf.setdefault("extractor", {})
-    settings = get_app_settings(db)
-    pp_cfgs = get_postprocess_site_configs(db, settings["postprocess_default_sites"])
-    icon_cfgs = get_site_icon_configs(db)
-
-    if default_prof is None:
-        extractor.pop(clean_site, None)
-        pp_cfgs.pop(clean_site, None)
-        icon_cfgs.pop(clean_site, None)
-    else:
-        extractor[clean_site] = copy.deepcopy(default_prof["config"])
-        pp_cfgs[clean_site] = copy.deepcopy(default_prof["postprocess_config"])
-        if default_prof["icon_config"]:
-            icon_cfgs[clean_site] = copy.deepcopy(default_prof["icon_config"])
-        else:
-            icon_cfgs.pop(clean_site, None)
-
-    save_global_config(db, conf, note=note or f"同步站点档案 {clean_site}")
-    save_postprocess_site_configs(db, pp_cfgs)
-    save_site_icon_configs(db, icon_cfgs)
-
-
-def sync_legacy_site_to_default_profile(db: Database, site: str) -> dict[str, Any] | None:
-    """Mirror legacy global_config_json changes for a single site into its default site_profiles row."""
-    ensure_site_profiles_migrated(db)
-    clean_site = site.strip().lower()
-    conf = load_global_config(db)
-    extractor = conf.get("extractor", {}) if isinstance(conf.get("extractor"), dict) else {}
-    site_cfg = extractor.get(clean_site)
-    settings = get_app_settings(db)
-    pp_cfgs = get_postprocess_site_configs(db, settings["postprocess_default_sites"])
-    icon_cfgs = get_site_icon_configs(db)
-    existing = get_default_site_profile(db, clean_site)
-
-    if not isinstance(site_cfg, dict):
-        # B-M8: the site is gone from the raw JSON (edited out, or an older snapshot restored).
-        # Keep the profile row so its liked-tweet history and icon survive; only empty its
-        # extractor config so it matches the raw JSON. Re-adding the site fills it again.
-        if existing is not None and existing.get("config"):
-            with db.session() as conn:
-                conn.execute(
-                    "UPDATE site_profiles SET config_json = '{}', updated_at = ? WHERE id = ?",
-                    (utc_now_iso(), existing["id"]),
-                )
-        return None
-
-    pp_cfg = pp_cfgs.get(
-        clean_site,
-        _normalize_site_pp_cfg({}, enabled_default=(clean_site in settings["postprocess_default_sites"])),
-    )
-    ic_cfg = icon_cfgs.get(clean_site) or {}
-    now = utc_now_iso()
-    if existing is None:
-        with db.session() as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO site_profiles (
-                    site, name, is_default, config_json, postprocess_json,
-                    icon_json, archive_name, notes, created_at, updated_at
-                ) VALUES (?, '默认档案', 1, ?, ?, ?, '', '', ?, ?)
-                """,
-                (
-                    clean_site,
-                    json.dumps(site_cfg, ensure_ascii=False),
-                    json.dumps(pp_cfg, ensure_ascii=False),
-                    json.dumps(ic_cfg, ensure_ascii=False),
-                    now,
-                    now,
-                ),
-            )
-            pid = int(cur.lastrowid)
-        return get_site_profile(db, pid)
-
-    with db.session() as conn:
-        conn.execute(
-            """
-            UPDATE site_profiles
-            SET config_json = ?, postprocess_json = ?, icon_json = ?, updated_at = ?
-            WHERE id = ?
-            """,
-            (
-                json.dumps(site_cfg, ensure_ascii=False),
-                json.dumps(pp_cfg, ensure_ascii=False),
-                json.dumps(ic_cfg, ensure_ascii=False),
-                now,
-                existing["id"],
-            ),
-        )
-    return get_site_profile(db, existing["id"])
-
-
-def sync_all_legacy_sites_to_profiles(db: Database) -> None:
-    """Reconcile all extractor[site] entries from raw global config into default site_profiles."""
-    ensure_site_profiles_migrated(db)
-    conf = load_global_config(db)
-    extractor = conf.get("extractor", {}) if isinstance(conf.get("extractor"), dict) else {}
-    legacy_sites = {str(k).strip().lower() for k, v in extractor.items() if isinstance(v, dict) and str(k).strip()}
-    for s in sorted(legacy_sites):
-        sync_legacy_site_to_default_profile(db, s)
-    # Default profiles whose site disappeared from the raw JSON are kept with an empty config
-    # instead of being deleted (B-M8): deleting also dropped twitter_profile_liked_ids.
-    for prof in list_site_profiles(db):
-        if prof["is_default"] and prof["site"] not in legacy_sites:
-            sync_legacy_site_to_default_profile(db, prof["site"])
-
-
 def create_site_profile(
     db: Database,
     *,
@@ -458,7 +341,6 @@ def create_site_profile(
     account_id: str = "",
     account_handle: str = "",
     notes: str = "",
-    sync_legacy: bool = True,
 ) -> dict[str, Any]:
     ensure_site_profiles_migrated(db)
     clean_site = site.strip().lower()
@@ -509,8 +391,6 @@ def create_site_profile(
             isolated_name = f"archive-{clean_site}-{new_id}.sqlite3"
             conn.execute("UPDATE site_profiles SET archive_name = ? WHERE id = ?", (isolated_name, new_id))
 
-    if sync_legacy and make_default:
-        sync_site_profile_to_legacy(db, clean_site, note=f"新增站点档案 {clean_site}:{prof_name}")
     prof = get_site_profile(db, new_id)
     assert prof is not None
     return prof
@@ -529,7 +409,6 @@ def update_site_profile(
     account_id: str | None = None,
     account_handle: str | None = None,
     notes: str | None = None,
-    sync_legacy: bool = True,
 ) -> dict[str, Any] | None:
     cur_prof = get_site_profile(db, profile_id)
     if cur_prof is None:
@@ -615,12 +494,10 @@ def update_site_profile(
                 if fallback is not None:
                     conn.execute("UPDATE site_profiles SET is_default = 1 WHERE id = ?", (int(fallback["id"]),))
 
-    if sync_legacy:
-        sync_site_profile_to_legacy(db, site, note=f"更新站点档案 {site}:{next_name}")
     return get_site_profile(db, profile_id)
 
 
-def delete_site_profile(db: Database, profile_id: int, *, sync_legacy: bool = True) -> bool:
+def delete_site_profile(db: Database, profile_id: int) -> bool:
     cur_prof = get_site_profile(db, profile_id)
     if cur_prof is None:
         return False
@@ -640,8 +517,6 @@ def delete_site_profile(db: Database, profile_id: int, *, sync_legacy: bool = Tr
             if nxt is not None:
                 conn.execute("UPDATE site_profiles SET is_default = 1 WHERE id = ?", (int(nxt["id"]),))
 
-    if sync_legacy:
-        sync_site_profile_to_legacy(db, site, note=f"删除站点档案 {site}:{cur_prof['name']}")
     return True
 
 
