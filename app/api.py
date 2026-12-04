@@ -1472,7 +1472,7 @@ def create_app(db: Database | None = None) -> Starlette:
         body = await _read_json_object(request)
         global_proxy = str(body.get("global_proxy", "")).strip()
         try:
-            max_concurrency = max(1, min(3, int(body.get("max_concurrency", 1))))
+            max_concurrency = max(1, min(8, int(body.get("max_concurrency", 1))))
             log_retention_days = max(1, min(365, int(body.get("log_retention_days", 30))))
             retries_val = max(0, min(20, int(body["retries"]))) if "retries" in body else None
             timeout_val = max(5.0, min(300.0, float(body["timeout"]))) if "timeout" in body else None

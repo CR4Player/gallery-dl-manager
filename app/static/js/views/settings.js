@@ -159,7 +159,7 @@ async function renderGeneralTab(root, ctx, isStale = () => false) {
     value: overview?.default_filename || "",
     placeholder: "留空沿用各站点内置默认模板，如 [{date:%Y-%m-%d}] {id}.{extension}",
   });
-  const concIn = el("input", { type: "number", min: "1", max: "3", value: settings.max_concurrency ?? 1 });
+  const concIn = el("input", { type: "number", min: "1", max: "8", value: settings.max_concurrency ?? 1 });
   const retDaysIn = el("input", { type: "number", min: "1", max: "365", value: settings.log_retention_days ?? 30 });
   const retriesIn = el("input", { type: "number", min: "0", max: "20", value: downloader.retries ?? 4 });
   const timeoutIn = el("input", { type: "number", min: "5", max: "300", step: "1", value: downloader.timeout ?? 30 });
@@ -253,7 +253,7 @@ async function renderGeneralTab(root, ctx, isStale = () => false) {
       settingRow("全局默认文件名模板", "留空回退至各站点内置模板", filenameIn, {
         tooltip: "当站点档案与任务均未设置文件名模板时生效；若全局也留空，则使用各 Extractor 的内置命名规则（如 Twitter 为 {tweet_id}_{num}.{extension}）。",
       }),
-      settingRow("最大并发下载数", "同时运行的任务上限（1–3）", concIn, {
+      settingRow("最大并发下载数", "同时运行的任务上限（1–8）", concIn, {
         tooltip: "保存后立即对新入队任务生效；过高的并发可能触发站点限流。",
       }),
       settingRow("运行日志保留天数", "超期运行日志将自动清理", retDaysIn),

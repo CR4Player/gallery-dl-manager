@@ -480,7 +480,7 @@ def get_app_settings(db: Database) -> dict[str, Any]:
     conc = stored.get("max_concurrency")
     if conc is not None:
         try:
-            result["max_concurrency"] = max(1, min(3, int(conc)))
+            result["max_concurrency"] = max(1, min(8, int(conc)))
         except ValueError:
             pass
     ret = stored.get("log_retention_days")
