@@ -216,9 +216,24 @@ class BadRequestError(ValueError):
     """Client error that maps to HTTP 400 (subclasses ValueError so existing handlers return 400)."""
 
 
-async def _read_json_object(request: Request) -> dict[str, Any]:
+def _content_length_guard(request: Request, limit: int, label: str) -> None:
+    """Reject obviously oversized bodies before reading them into memory.
+
+    Content-Length is client-supplied, so this is only a fast path; callers must
+    still check the byte count after reading. Raising BadRequestError keeps the
+    response shape consistent with the other body validators.
+    """
+    raw = request.headers.get("content-length", "").strip()
+    if raw.isdigit() and int(raw) > limit:
+        raise BadRequestError(f"{label}过大（上限 {limit // 1024} KB）")
+
+
+async def _read_json_object(request: Request, max_bytes: int = 1024 * 1024) -> dict[str, Any]:
     """Parse the request body as a JSON object. An empty body is treated as {}."""
+    _content_length_guard(request, max_bytes, "请求体")
     raw = await request.body()
+    if len(raw) > max_bytes:
+        raise BadRequestError(f"请求体过大（上限 {max_bytes // 1024} KB）")
     if not raw.strip():
         return {}
     try:
@@ -2045,6 +2060,7 @@ def create_app(db: Database | None = None) -> Starlette:
             ext = Path(orig_name).suffix.lower()
             if ext not in _ICON_MIME_MAP:
                 return JSONResponse({"error": "仅支持 .svg、.png、.webp、.jpg、.jpeg、.ico 格式"}, status_code=400)
+            _content_length_guard(request, 512 * 1024, "图标文件")
             raw = await upload.read()
         finally:
             await upload.close()
@@ -2341,7 +2357,10 @@ def create_app(db: Database | None = None) -> Starlette:
                 if upload is None:
                     raise ValueError("缺少上传文件")
                 filename = str(form.get("filename") or getattr(upload, "filename", "list.txt"))
+                _content_length_guard(request, 2 * 1024 * 1024, "列表文件")
                 raw_bytes = await upload.read()
+                if len(raw_bytes) > 2 * 1024 * 1024:
+                    raise ValueError("列表文件过大（上限 2 MB）")
                 content = raw_bytes.decode("utf-8", errors="replace")
             else:
                 body = await _read_json_object(request)
@@ -2434,7 +2453,8 @@ def create_app(db: Database | None = None) -> Starlette:
     async def api_archive_twitter_ids_post(request: Request) -> Response:
         if err := _guard_sync_or_admin(request):
             return err
-        body = await _read_json_object(request)
+        # Clients batch IDs; allow a larger body than the interactive endpoints.
+        body = await _read_json_object(request, max_bytes=8 * 1024 * 1024)
         add_ids = body.get("add") if isinstance(body.get("add"), list) else []
         remove_ids = body.get("remove") if isinstance(body.get("remove"), list) else []
         source = str(body.get("source", "browser")).strip() or "browser"
@@ -2540,7 +2560,10 @@ def create_app(db: Database | None = None) -> Starlette:
                 raw_pid = str(form.get("profile_id", "") or "").strip()
                 if raw_pid.isdigit() and int(raw_pid) > 0:
                     req_pid = int(raw_pid)
+                _content_length_guard(request, 16 * 1024 * 1024, "like.js 文件")
                 raw_bytes = await upload.read()
+                if len(raw_bytes) > 16 * 1024 * 1024:
+                    raise ValueError("like.js 文件过大（上限 16 MB）")
                 content = raw_bytes.decode("utf-8", errors="replace")
             else:
                 body = await _read_json_object(request)

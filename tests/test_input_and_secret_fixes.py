@@ -373,5 +373,34 @@ class AsciiTweetIdTests(_EnvTestCase):
         self.assertEqual(len(_compute_etag(["123", fw])), 16)
 
 
+class RequestBodyLimitTests(_EnvTestCase):
+    """Oversized bodies must be refused before they are buffered into memory."""
+
+    def test_advertised_oversize_is_rejected_without_reading(self) -> None:
+        app = create_app(self.db)
+        st, body = self.call(
+            app,
+            "POST",
+            "/api/tasks",
+            raw_body=b"{}",
+            headers={"Content-Type": "application/json", "Content-Length": str(2 * 1024 * 1024)},
+        )
+        self.assertEqual(st, 400, body)
+        self.assertIn("过大", body["error"])
+
+    def test_undeclared_oversize_body_is_still_capped(self) -> None:
+        app = create_app(self.db)
+        blob = b'{"pad":"' + b"x" * (1100 * 1024) + b'"}'
+        st, body = self.call(app, "POST", "/api/tasks", raw_body=blob, headers={"Content-Type": "application/json"})
+        self.assertEqual(st, 400, body)
+        self.assertIn("过大", body["error"])
+
+    def test_client_batch_endpoint_keeps_a_larger_budget(self) -> None:
+        app = create_app(self.db)
+        ids = [str(1000000000000 + i) for i in range(20000)]
+        st, body = self.call(app, "POST", "/api/archive/twitter-ids", body={"add": ids, "source": "manual"})
+        self.assertEqual(st, 200, body)
+
+
 if __name__ == "__main__":
     unittest.main()
