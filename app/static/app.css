@@ -502,6 +502,15 @@
     flex: 1;
   }
 
+  /* The router focuses <main> after the first mount so screen readers announce the new
+     view. It is only reachable programmatically (tabindex="-1"), so the global focus
+     ring would otherwise draw a full-page rectangle on every reload — white in dark
+     mode, black in light mode — until the next navigation. */
+  .fl-main:focus,
+  .fl-main:focus-visible {
+    outline: none;
+  }
+
   /* Per-navigation root inside <main>; contents mode keeps <main>'s flex layout for the page. */
   .fl-route {
     display: contents;
