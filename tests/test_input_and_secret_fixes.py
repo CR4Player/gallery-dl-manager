@@ -257,8 +257,8 @@ class WriteOnlySecretTests(_EnvTestCase):
         self.assertNotIn("SECRETPATH", json.dumps(masked))
         self.assertEqual(ch["secret_hints"]["url"], "https://hooks.example.com/…")
 
-    def test_raw_config_masked_and_round_trips(self) -> None:
-        """B-L4: /api/config/raw returned every cookie and password in clear text."""
+    def test_stored_secrets_never_reach_the_frontend(self) -> None:
+        """B-L4: the config previews must not hand cookies and passwords back in clear text."""
         app = create_app(self.db)
         conf = {
             "extractor": {
@@ -267,29 +267,17 @@ class WriteOnlySecretTests(_EnvTestCase):
             }
         }
         save_global_config(self.db, conf, note="seed")
-        st, body = self.call(app, "GET", "/api/config/raw")
-        text = body["config_json"]
+        st, body = self.call(app, "GET", "/api/config/overview")
+        text = json.dumps(body)
         for secret in ("AUTHTOKEN123", "CT0VALUE", "PIXIVREFRESH"):
             self.assertNotIn(secret, text)
-        self.assertIn(MASKED_SECRET, text)
-        st, revealed = self.call(app, "GET", "/api/config/raw?reveal=1")
-        self.assertIn("AUTHTOKEN123", revealed["config_json"])
 
-        # Editing a non-secret field in the masked text keeps every secret.
-        edited = json.loads(text)
-        edited["extractor"]["twitter"]["retweets"] = True
-        st, _ = self.call(app, "PUT", "/api/config/raw", body={"config_json": json.dumps(edited)})
+        # Editing a non-secret field through the settings endpoint keeps every secret.
+        st, _ = self.call(app, "PUT", "/api/config/settings", body={"default_skip": "false"})
         self.assertEqual(st, 200)
         now = load_global_config(self.db)
         self.assertEqual(now["extractor"]["twitter"]["cookies"]["auth_token"], "AUTHTOKEN123")
         self.assertEqual(now["extractor"]["pixiv"]["refresh-token"], "PIXIVREFRESH")
-        self.assertTrue(now["extractor"]["twitter"]["retweets"])
-
-        # A placeholder with nothing behind it is refused instead of being saved literally.
-        edited["extractor"]["deviantart"] = {"refresh-token": MASKED_SECRET}
-        st, body = self.call(app, "PUT", "/api/config/raw", body={"config_json": json.dumps(edited)})
-        self.assertEqual(st, 400)
-        self.assertIn("deviantart", body["error"])
 
 
 class ProfileSyncKeepsHistoryTests(_EnvTestCase):

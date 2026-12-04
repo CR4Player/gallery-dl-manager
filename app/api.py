@@ -52,10 +52,8 @@ from app.config_manager import (
     import_legacy_if_needed,
     list_input_files,
     load_global_config,
-    mask_config_secrets,
     parse_cookies_input,
     redact_text,
-    restore_masked_secrets,
     save_global_config,
     save_input_file,
     save_postprocess_site_configs,
@@ -78,7 +76,6 @@ from app.site_profiles import (
     list_site_profiles,
     parse_dedup_profile_ids,
     parse_site_profiles_map,
-    sync_all_legacy_sites_to_profiles,
     sync_legacy_site_to_default_profile,
     update_site_profile,
 )
@@ -2297,50 +2294,6 @@ def create_app(db: Database | None = None) -> Starlette:
         finally:
             tmp_conf_path.unlink(missing_ok=True)
 
-    async def api_config_raw_get(request: Request) -> Response:
-        if err := _guard_api(request):
-            return err
-        conf = load_global_config(database)
-        if request.query_params.get("reveal") not in ("1", "true"):
-            # Secrets stay write-only unless explicitly requested; PUT puts the placeholders back.
-            conf = mask_config_secrets(conf)
-        return JSONResponse({"config_json": json.dumps(conf, ensure_ascii=False, indent=2)})
-
-    async def api_config_raw_put(request: Request) -> Response:
-        if err := _guard_api(request):
-            return err
-        body = await _read_json_object(request)
-        raw_text = str(body.get("config_json", ""))
-        note = str(body.get("note", "手动编辑 JSON 配置")).strip() or "手动编辑 JSON 配置"
-        try:
-            parsed = json.loads(raw_text)
-            if not isinstance(parsed, dict):
-                raise ValueError("根配置必须是 JSON 对象")
-        except Exception as exc:
-            return JSONResponse({"error": f"JSON 格式错误: {exc}"}, status_code=400)
-        try:
-            parsed = restore_masked_secrets(parsed, load_global_config(database))
-        except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
-        snap_id = save_global_config(database, parsed, note=note)
-        sync_all_legacy_sites_to_profiles(database)
-        manager.emit_global({"type": "config_changed"})
-        return JSONResponse({"ok": True, "snapshot_id": snap_id})
-
-    async def api_config_snapshot_restore(request: Request) -> Response:
-        if err := _guard_api(request):
-            return err
-        snap_id = int(request.path_params["snap_id"])
-        with database.session() as conn:
-            row = conn.execute("SELECT config_json, note FROM config_snapshots WHERE id = ?", (snap_id,)).fetchone()
-        if not row:
-            return JSONResponse({"error": "配置快照不存在"}, status_code=404)
-        parsed = json.loads(row["config_json"])
-        new_id = save_global_config(database, parsed, note=f"回滚至快照 #{snap_id}")
-        sync_all_legacy_sites_to_profiles(database)
-        manager.emit_global({"type": "config_changed"})
-        return JSONResponse({"ok": True, "snapshot_id": new_id})
-
     async def api_inputs_list(request: Request) -> Response:
         if err := _guard_api(request):
             return err
@@ -2653,9 +2606,6 @@ def create_app(db: Database | None = None) -> Starlette:
         Route("/api/config/site/{site:str}/icon/upload", api_config_site_icon_upload, methods=["POST"]),
         Route("/api/config/site/{site:str}/icon", api_config_site_icon_delete, methods=["DELETE"]),
         Route("/api/site-icons/file/{filename:str}", api_site_icon_file, methods=["GET"]),
-        Route("/api/config/raw", api_config_raw_get, methods=["GET"]),
-        Route("/api/config/raw", api_config_raw_put, methods=["PUT"]),
-        Route("/api/config/snapshots/{snap_id:int}/restore", api_config_snapshot_restore, methods=["POST"]),
         Route("/api/inputs", api_inputs_list, methods=["GET"]),
         Route("/api/inputs/upload", api_inputs_upload, methods=["POST"]),
         Route("/api/inputs/{filename:str}", api_inputs_delete, methods=["DELETE"]),

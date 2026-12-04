@@ -10,8 +10,6 @@ from app.config_manager import (
     import_legacy_if_needed,
     list_input_files,
     load_global_config,
-    MASKED_SECRET,
-    mask_config_secrets,
     parse_cookies_input,
     redact_text,
     save_input_file,
@@ -261,12 +259,10 @@ class ConfigManagerTests(unittest.TestCase):
                 }
             }
         }
-        masked = mask_config_secrets(config)["extractor"]["tumblr"]
         preview = redact_config_for_preview(config)["extractor"]["tumblr"]
         for key in ("api-secret", "access-token-secret", "api_key"):
-            self.assertEqual(masked[key], MASKED_SECRET)
             self.assertEqual(preview[key], "[REDACTED]")
-        self.assertEqual(masked["author"], "visible-author")
+        self.assertEqual(preview["author"], "visible-author")
 
     def test_empty_site_profiles_fall_back_to_global_postprocess_configs(self):
         config = synthesize_runtime_config(
