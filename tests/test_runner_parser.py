@@ -1,3 +1,4 @@
+import os
 import tempfile
 import time
 import unittest
@@ -92,7 +93,19 @@ class RunnerParserTests(unittest.TestCase):
             self.assertEqual(tail, lines[-300:])
 
     def test_cleanup_old_history_preserves_active_runs_and_repairs_task_pointer(self):
+        # _cleanup_old_history also prunes get_data_dir()/logs, so DATA_DIR must point into the
+        # temp dir: the default "/data" does not exist on a CI runner (B-CI1).
+        old_data_dir = os.environ.get("DATA_DIR")
+
+        def _restore_data_dir() -> None:
+            if old_data_dir is None:
+                os.environ.pop("DATA_DIR", None)
+            else:
+                os.environ["DATA_DIR"] = old_data_dir
+
+        self.addCleanup(_restore_data_dir)
         with tempfile.TemporaryDirectory() as td:
+            os.environ["DATA_DIR"] = td
             root = Path(td)
             db = Database(root / "app.db")
             db.init_schema()
