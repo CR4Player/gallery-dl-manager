@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from app.alerts import clear_alerts, list_alerts, mark_alerts_read
+from app.alerts import clear_alerts, count_alerts, list_alerts, mark_alerts_read
 from app.db import Database, utc_now_iso
 
 
@@ -93,6 +93,7 @@ class AlertsTests(unittest.TestCase):
                 ],
             )
 
+        self.assertEqual(count_alerts(self.db), {"total": 208, "unread_count": 208})
         page = list_alerts(self.db)
         self.assertEqual(page["total"], 208)
         self.assertEqual(page["unread_count"], 208)
@@ -101,6 +102,7 @@ class AlertsTests(unittest.TestCase):
         self.assertEqual(list_alerts(self.db)["unread_count"], 0)
         self.assertEqual(clear_alerts(self.db, clear_all=True), 208)
         self.assertEqual(list_alerts(self.db)["total"], 0)
+        self.assertEqual(count_alerts(self.db), {"total": 0, "unread_count": 0})
 
 
 if __name__ == "__main__":

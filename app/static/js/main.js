@@ -143,10 +143,11 @@ async function refreshHealthAndTasksBadge() {
   }
 }
 
+// The backend only ever reports auth_error / failed / partial alerts, so the
+// action, severity and site fallbacks below stay exhaustive for those three.
 function resolveAlertAction(alert) {
   if (!alert) return null;
-  if (alert.action?.route) return alert.action;
-  const firstSite = alert.site || (Array.isArray(alert.sites) ? alert.sites[0] : "");
+  const firstSite = Array.isArray(alert.sites) && alert.sites.length ? alert.sites[0] : "";
   if (alert.status === "auth_error" && firstSite) {
     return {
       label: `更新 ${siteLabel(firstSite)} 凭据`,
@@ -162,10 +163,13 @@ function resolveAlertAction(alert) {
   if (firstSite) {
     return { label: "查看站点", route: `#site/${encodeURIComponent(firstSite)}` };
   }
-  if (alert.task_id) {
-    return { label: "查看任务", route: `#task/${alert.task_id}` };
-  }
   return null;
+}
+
+function alertSeverity(status) {
+  if (status === "auth_error") return { cls: "err", label: "认证失效" };
+  if (status === "partial") return { cls: "warn", label: "部分失败" };
+  return { cls: "err", label: "异常" };
 }
 
 function renderAlertsUI() {
@@ -175,7 +179,7 @@ function renderAlertsUI() {
   if (!listEl) return;
 
   const items = alertsState.items || [];
-  const unread = alertsState.unread_count ?? items.filter((a) => !a.read_at && !a.read).length;
+  const unread = alertsState.unread_count ?? items.filter((a) => !a.read).length;
 
   if (badge) {
     badge.textContent = String(unread);
@@ -192,26 +196,10 @@ function renderAlertsUI() {
   }
 
   for (const a of items) {
-    const isUnread = !a.read_at && !a.read;
-    const st = a.status || a.severity || a.level || "";
-    const severityCls =
-      st === "auth_error" || st === "failed" || st === "error"
-        ? "err"
-        : st === "partial" || st === "warn" || st === "warning"
-          ? "warn"
-          : "info";
-    const severityLabel =
-      st === "auth_error"
-        ? "认证失效"
-        : st === "partial"
-          ? "部分失败"
-          : severityCls === "err"
-            ? "异常"
-            : severityCls === "warn"
-              ? "警告"
-              : "提示";
+    const isUnread = !a.read;
+    const { cls: severityCls, label: severityLabel } = alertSeverity(a.status);
     const act = resolveAlertAction(a);
-    const siteName = a.site || (Array.isArray(a.sites) ? a.sites[0] : "");
+    const siteName = Array.isArray(a.sites) && a.sites.length ? a.sites[0] : "";
     const siteLabelText = siteName ? siteLabel(siteName) : "";
 
     const row = el(
@@ -223,7 +211,7 @@ function renderAlertsUI() {
         el(
           "div",
           { class: "alert-main" },
-          el("span", { class: `health-dot ${severityCls === "err" ? "error" : severityCls === "warn" ? "warn" : "ok"}`, style: { marginTop: "6px" } }),
+          el("span", { class: `health-dot ${severityCls === "warn" ? "warn" : "error"}`, style: { marginTop: "6px" } }),
           el(
             "div",
             { class: "alert-body" },
@@ -244,7 +232,7 @@ function renderAlertsUI() {
           onClick: async (e) => {
             e.stopPropagation();
             try {
-              await api.post("/api/alerts/clear", { alert_key: a.alert_key || a.key || a.id });
+              await api.post("/api/alerts/clear", { alert_key: a.alert_key });
               await refreshAlerts();
             } catch (err) {
               toast(`删除通知失败：${err.message}`, "danger");
@@ -261,7 +249,7 @@ function renderAlertsUI() {
               class: `fl-btn xs${severityCls === "err" ? " danger" : ""}`,
               onClick: async () => {
                 if (isUnread) {
-                  await api.post("/api/alerts/read", { alert_key: a.alert_key || a.key || a.id }).catch(() => {});
+                  await api.post("/api/alerts/read", { alert_key: a.alert_key }).catch(() => {});
                 }
                 document.getElementById("alerts-popover")?.hidePopover?.();
                 navigate(act.route);
@@ -278,7 +266,7 @@ async function refreshAlerts() {
   try {
     const res = await api.get("/api/alerts");
     alertsState = {
-      items: res?.items || res?.alerts || [],
+      items: res?.items || [],
       unread_count: res?.unread_count ?? 0,
     };
     renderAlertsUI();

@@ -659,9 +659,6 @@ def create_app(db: Database | None = None) -> Starlette:
             recent_rows = conn.execute(
                 "SELECT * FROM runs ORDER BY id DESC LIMIT 15"
             ).fetchall()
-            alert_rows = conn.execute(
-                "SELECT * FROM runs WHERE status IN ('failed', 'auth_error', 'partial') ORDER BY id DESC LIMIT 5"
-            ).fetchall()
             today_dl = conn.execute(
                 "SELECT COALESCE(SUM(downloaded_count), 0) FROM runs WHERE created_at >= ? AND simulate = 0",
                 (today_start,),
@@ -709,12 +706,10 @@ def create_app(db: Database | None = None) -> Starlette:
 
         archive_entries = await asyncio.to_thread(_count_archive_entries)
         input_files_count = len(list_input_files())
-        alert_summary = alerts.list_alerts(database, limit=50)
 
         return JSONResponse(
             {
                 "scheduler_paused": settings["scheduler_paused"],
-                "unread_alerts_count": alert_summary["unread_count"],
                 "stats": {
                     "today_downloaded": int(today_dl),
                     "week_downloaded": int(week_dl),
@@ -732,7 +727,6 @@ def create_app(db: Database | None = None) -> Starlette:
                     "input_files_count": input_files_count,
                 },
                 "recent_runs": [_run_with_live(r) for r in recent_rows],
-                "recent_alerts": [_run_with_live(r) for r in alert_rows],
                 "versions": await asyncio.to_thread(get_versions),
             }
         )
@@ -2185,13 +2179,11 @@ def create_app(db: Database | None = None) -> Starlette:
                 with database.session() as conn:
                     running = conn.execute("SELECT COUNT(*) FROM runs WHERE status = 'running'").fetchone()[0]
                     queued = conn.execute("SELECT COUNT(*) FROM runs WHERE status = 'queued'").fetchone()[0]
-                unread = alerts.list_alerts(database, limit=50)["unread_count"]
                 hello = {
                     "type": "hello",
                     "scheduler_paused": settings["scheduler_paused"],
                     "running_count": int(running),
                     "queued_count": int(queued),
-                    "unread_alerts_count": int(unread),
                 }
                 yield f"data: {json.dumps(hello, ensure_ascii=False)}\n\n"
 
