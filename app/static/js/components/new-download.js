@@ -1,5 +1,5 @@
 import { api } from "../api.js";
-import { el, toast, detectSiteFromUrl, SITE_LABELS, healthBadge } from "../util.js";
+import { el, toast, detectSiteFromUrl, siteLabel, ensureSiteCatalog, healthBadge } from "../util.js";
 import { icon } from "../icons.js";
 import { navigate } from "../router.js";
 import { createDownloadOptions } from "./download-options.js";
@@ -127,7 +127,7 @@ function updateDetectedSites(urlsText, statusBox) {
         el(
           "div",
           { class: "row-actions sm-gap" },
-          el("strong", { class: "sm" }, SITE_LABELS[site] || site),
+          el("strong", { class: "sm" }, siteLabel(site)),
           healthBadge(health)
         ),
         el("span", { class: "muted xs" }, infoText)
@@ -405,6 +405,7 @@ function ensureBound() {
 
 export async function openDownloadDrawer(prefill = {}) {
   ensureBound();
+  await ensureSiteCatalog();
   const dialog = document.getElementById("download-drawer");
   if (!dialog) return;
   if (typeof dialog.showModal === "function" && !dialog.open) {

@@ -8,7 +8,7 @@ import {
   fmtTimeShort,
   relTime,
   debounce,
-  SITE_LABELS,
+  siteLabel,
 } from "../util.js";
 import { navigate } from "../router.js";
 import { createDownloadOptions } from "../components/download-options.js";
@@ -479,7 +479,7 @@ export async function renderTasks(container, _route, ctx) {
             "div",
             { class: "task-title-row" },
             el("a", { href: `#task/${t.id}`, class: "task-name", title: t.name || `任务 #${t.id}` }, t.name || `任务 #${t.id}`),
-            ...sitesList.slice(0, 3).map((s) => el("span", { class: "fl-badge" }, SITE_LABELS[s] || s))
+            ...sitesList.slice(0, 3).map((s) => el("span", { class: "fl-badge" }, siteLabel(s)))
           ),
           el("div", { class: "task-url", title: urlSummary }, urlSummary)
         ),

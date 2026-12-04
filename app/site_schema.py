@@ -6,6 +6,8 @@ import copy
 import functools
 from typing import Any
 
+from app.site_catalog import SITE_ALIASES, SITE_CATALOG
+
 AUTH_FIELD_DEFS: dict[str, dict[str, Any]] = {
     "cookies": {
         "key": "cookies",
@@ -275,9 +277,10 @@ CURATED_SITE_SCHEMAS: dict[str, dict[str, Any]] = {
 }
 
 # Share schema definitions for aliases
-CURATED_SITE_SCHEMAS["kemono"] = CURATED_SITE_SCHEMAS["kemonoparty"]
-CURATED_SITE_SCHEMAS["coomer"] = CURATED_SITE_SCHEMAS["kemonoparty"]
-CURATED_SITE_SCHEMAS["x"] = CURATED_SITE_SCHEMAS["twitter"]
+for _alias, _canonical in SITE_ALIASES.items():
+    if _canonical in CURATED_SITE_SCHEMAS:
+        CURATED_SITE_SCHEMAS[_alias] = CURATED_SITE_SCHEMAS[_canonical]
+del _alias, _canonical
 
 GENERAL_BUILTIN_DEFAULTS: dict[str, Any] = {
     "filename": "{filename}.{extension}",
@@ -393,9 +396,10 @@ EXTRACTOR_BUILTIN_DEFAULTS: dict[str, dict[str, Any]] = {
     },
 }
 
-EXTRACTOR_BUILTIN_DEFAULTS["kemono"] = EXTRACTOR_BUILTIN_DEFAULTS["kemonoparty"]
-EXTRACTOR_BUILTIN_DEFAULTS["coomer"] = EXTRACTOR_BUILTIN_DEFAULTS["kemonoparty"]
-EXTRACTOR_BUILTIN_DEFAULTS["x"] = EXTRACTOR_BUILTIN_DEFAULTS["twitter"]
+for _alias, _canonical in SITE_ALIASES.items():
+    if _canonical in EXTRACTOR_BUILTIN_DEFAULTS:
+        EXTRACTOR_BUILTIN_DEFAULTS[_alias] = EXTRACTOR_BUILTIN_DEFAULTS[_canonical]
+del _alias, _canonical
 
 
 @functools.lru_cache(maxsize=64)
@@ -493,3 +497,20 @@ def get_site_schema(site: str) -> dict[str, Any]:
 def list_site_schemas() -> dict[str, dict[str, Any]]:
     """Return schemas for all curated extractors."""
     return {k: get_site_schema(k) for k in CURATED_SITE_SCHEMAS}
+
+
+def list_site_catalog() -> dict[str, dict[str, Any]]:
+    """Return the canonical site catalog consumed by the frontend.
+
+    Aliases are published with the catalog so the browser never needs its own
+    copy of the domain/label tables (previously ``app/static/js/util.js``).
+    """
+    return {
+        key: {
+            "label": entry["label"],
+            "domains": list(entry["domains"]),
+            "aliases": list(entry["aliases"]),
+            "curated": key in CURATED_SITE_SCHEMAS,
+        }
+        for key, entry in SITE_CATALOG.items()
+    }

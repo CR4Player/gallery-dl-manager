@@ -1,17 +1,14 @@
 import { api } from "../api.js";
-import { el, healthBadge, toast, positionPopoverFallback, SITE_LABELS, SITE_DOMAINS, fmtTimeShort } from "../util.js";
+import { el, healthBadge, toast, positionPopoverFallback, ensureSiteCatalog, siteDomains, siteLabel, isKnownSite, siteCatalogKeys, fmtTimeShort } from "../util.js";
 import { navigate } from "../router.js";
 import { pageHead, infoBar, emptyState } from "../ui.js";
 import { icon } from "../icons.js";
 import { siteBrandIcon, siteIconTile } from "../site-icons.js";
 
 function buildFallbackExtractors() {
-  const keys = new Set([...Object.keys(SITE_LABELS), ...Object.keys(SITE_DOMAINS)]);
-  return [...keys].sort().map((site) => ({
-    site,
-    label: SITE_LABELS[site] || site,
-    domains: SITE_DOMAINS[site] || [],
-  }));
+  return siteCatalogKeys()
+    .sort()
+    .map((site) => ({ site, label: siteLabel(site), domains: siteDomains(site) }));
 }
 
 function extractQueryHost(raw) {
@@ -29,6 +26,7 @@ function extractQueryHost(raw) {
 }
 
 export async function renderSites(container) {
+  await ensureSiteCatalog();
   const [profilesRes, syncRes, extractorsRes] = await Promise.all([
     api.get("/api/site-profiles"),
     api.get("/api/twitter-sync/status").catch(() => null),
@@ -58,8 +56,8 @@ export async function renderSites(container) {
       if (!site) continue;
       catalogMap.set(site, {
         site,
-        label: item.label || SITE_LABELS[site] || site,
-        domains: Array.isArray(item.domains) ? item.domains : SITE_DOMAINS[site] || [],
+        label: item.label || siteLabel(site),
+        domains: Array.isArray(item.domains) ? item.domains : siteDomains(site),
       });
     }
   }
@@ -76,8 +74,8 @@ export async function renderSites(container) {
     const entries = profiles
       .filter((p) => {
         if (!searchQuery) return true;
-        const domains = (p.domains || SITE_DOMAINS[p.site] || []).join(" ");
-        const label = SITE_LABELS[p.site] || catalogMap.get(p.site)?.label || "";
+        const domains = (p.domains || siteDomains(p.site)).join(" ");
+        const label = siteLabel(p.site) || catalogMap.get(p.site)?.label || "";
         return `${p.site} ${p.name || ""} ${label} ${domains}`.toLowerCase().includes(searchQuery);
       })
       .sort((a, b) => {
@@ -115,13 +113,13 @@ export async function renderSites(container) {
     for (const info of entries) {
       const key = info.site;
       const health = info.health || "unknown";
-      const domainList = info.domains || SITE_DOMAINS[key] || [];
+      const domainList = info.domains || siteDomains(key);
       const domains = domainList.slice(0, 3).join(", ");
       const cookieCount = Number(info.cookie_count || 0);
       const authCount = Array.isArray(info.auth_fields) ? info.auth_fields.length : 0;
       const hasCreds = Boolean(info.has_credentials || cookieCount > 0 || authCount > 0);
       const taskCount = Array.isArray(info.task_ids) ? info.task_ids.length : 0;
-      const label = SITE_LABELS[key] || catalogMap.get(key)?.label || key;
+      const label = siteLabel(key) || catalogMap.get(key)?.label || key;
       const multiCount = siteCounts[key] || 0;
       const showProfileBadge = multiCount > 1 || (info.name && info.name !== "默认" && info.name !== "默认档案");
 
@@ -239,8 +237,8 @@ export async function renderSites(container) {
     const qHost = extractQueryHost(q);
     if (!q) {
       return [...extractorCatalog].sort((a, b) => {
-        const ba = SITE_LABELS[a.site] ? 0 : 1;
-        const bb = SITE_LABELS[b.site] ? 0 : 1;
+        const ba = isKnownSite(a.site) ? 0 : 1;
+        const bb = isKnownSite(b.site) ? 0 : 1;
         if (ba !== bb) return ba - bb;
         return a.site.localeCompare(b.site);
       });

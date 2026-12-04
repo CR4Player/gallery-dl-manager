@@ -8,7 +8,7 @@ import {
   fmtDuration,
   relTime,
   debounce,
-  SITE_LABELS,
+  siteLabel,
 } from "../util.js";
 import { navigate } from "../router.js";
 import { createDownloadOptions } from "../components/download-options.js";
@@ -845,7 +845,7 @@ export async function renderTaskDetail(container, route, ctx) {
       breadcrumb([{ label: "定时任务", href: "#tasks" }, { label: currentName || `任务 #${task.id}` }]),
       pageHead({
         eyebrow: "Task detail",
-        title: [titleTextNode, ...matchedSites.map((s) => el("a", { class: "fl-badge info", href: `#site/${encodeURIComponent(s)}` }, SITE_LABELS[s] || s))],
+        title: [titleTextNode, ...matchedSites.map((s) => el("a", { class: "fl-badge info", href: `#site/${encodeURIComponent(s)}` }, siteLabel(s)))],
         subtitle: subtitleTextNode,
         actions: [
           enablePill,

@@ -1,4 +1,4 @@
-import { el, SITE_DOMAINS } from "./util.js";
+import { el } from "./util.js";
 import { icon } from "./icons.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -325,7 +325,7 @@ function cleanSlug(raw) {
 export function defaultSlugForProvider(siteKey, provider = "auto", domains = []) {
   const key = resolveSiteBrandKey(siteKey);
   const prov = String(provider || "auto").trim().toLowerCase();
-  const domainList = Array.isArray(domains) && domains.length ? domains : SITE_DOMAINS[key] || SITE_DOMAINS[siteKey] || [];
+  const domainList = Array.isArray(domains) && domains.length ? domains : [];
   if (prov === "2fa.directory") {
     return TWOFA_DEFAULT_DOMAINS[key] || domainList[0] || (key ? `${key}.com` : "");
   }

@@ -79,7 +79,7 @@ from app.site_profiles import (
     sync_legacy_site_to_default_profile,
     update_site_profile,
 )
-from app.site_schema import get_site_schema, list_site_schemas
+from app.site_schema import get_site_schema, list_site_catalog, list_site_schemas
 from app.version import get_versions
 
 mimetypes.add_type("application/javascript", ".js")
@@ -1795,7 +1795,7 @@ def create_app(db: Database | None = None) -> Starlette:
     async def api_site_schemas_list(request: Request) -> Response:
         if err := _guard_api(request):
             return err
-        return JSONResponse({"schemas": list_site_schemas()})
+        return JSONResponse({"schemas": list_site_schemas(), "catalog": list_site_catalog()})
 
     async def api_site_profiles_list(request: Request) -> Response:
         if err := _guard_api(request):

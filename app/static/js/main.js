@@ -1,6 +1,6 @@
 import { api } from "./api.js";
 import { events } from "./events.js";
-import { el, toast, confirmModal, positionPopoverFallback, SITE_LABELS, debounce } from "./util.js";
+import { el, toast, confirmModal, positionPopoverFallback, siteLabel, ensureSiteCatalog, debounce } from "./util.js";
 import { icon } from "./icons.js";
 import { emptyState } from "./ui.js";
 import { startRouter, navigate, parseHash } from "./router.js";
@@ -149,7 +149,7 @@ function resolveAlertAction(alert) {
   const firstSite = alert.site || (Array.isArray(alert.sites) ? alert.sites[0] : "");
   if (alert.status === "auth_error" && firstSite) {
     return {
-      label: `更新 ${SITE_LABELS[firstSite] || firstSite} 凭据`,
+      label: `更新 ${siteLabel(firstSite)} 凭据`,
       route: `#site/${encodeURIComponent(firstSite)}`,
     };
   }
@@ -212,7 +212,7 @@ function renderAlertsUI() {
               : "提示";
     const act = resolveAlertAction(a);
     const siteName = a.site || (Array.isArray(a.sites) ? a.sites[0] : "");
-    const siteLabel = siteName ? SITE_LABELS[siteName] || siteName : "";
+    const siteLabelText = siteName ? siteLabel(siteName) : "";
 
     const row = el(
       "div",
@@ -231,7 +231,7 @@ function renderAlertsUI() {
               "div",
               { class: "row-actions xs-gap" },
               el("span", { class: `fl-badge ${severityCls}` }, severityLabel),
-              el("strong", { class: "alert-title" }, a.title || (siteLabel ? `${siteLabel} 异常` : "系统通知"))
+              el("strong", { class: "alert-title" }, a.title || (siteLabelText ? `${siteLabelText} 异常` : "系统通知"))
             ),
             a.detail || a.message ? el("div", { class: "alert-detail" }, a.detail || a.message) : null
           )
@@ -483,7 +483,7 @@ async function bootstrap() {
   events.on("tasks_changed", () => debouncedRefreshHeader());
   events.on("alerts_changed", () => refreshAlerts());
 
-  await Promise.all([refreshHealthAndTasksBadge(), refreshAlerts()]);
+  await Promise.all([ensureSiteCatalog(), refreshHealthAndTasksBadge(), refreshAlerts()]);
   startRouter(mountRoute);
 }
 

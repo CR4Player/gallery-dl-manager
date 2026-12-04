@@ -1,5 +1,5 @@
 import { api } from "../api.js";
-import { el, toast, confirmModal, healthBadge, copyText, SITE_LABELS, SITE_DOMAINS, debounce, fmtTimeShort } from "../util.js";
+import { el, toast, confirmModal, healthBadge, copyText, siteLabel, siteDomains, debounce, fmtTimeShort } from "../util.js";
 import { navigate } from "../router.js";
 import { pageHead, cardHead, breadcrumb, field, metaList, infoBar, helpTip } from "../ui.js";
 import { icon } from "../icons.js";
@@ -328,7 +328,7 @@ export async function renderSiteDetail(container, route, ctx) {
   ppEnabled.addEventListener("change", refreshPpPreview);
 
   // Probe (-K) card
-  const sampleDomain = (SITE_DOMAINS[site] || [`${site}.com`])[0];
+  const sampleDomain = siteDomains(site)[0] || "";
   const probeUrlIn = el("input", {
     type: "url",
     placeholder: `https://${sampleDomain}/...`,
@@ -450,7 +450,7 @@ export async function renderSiteDetail(container, route, ctx) {
     }
   });
 
-  const siteDomainsList = healthItem.domains || SITE_DOMAINS[site] || [];
+  const siteDomainsList = healthItem.domains || siteDomains(site);
   let iconState = info.icon_config
     ? {
         provider: info.icon_config.provider || "auto",
@@ -653,7 +653,7 @@ export async function renderSiteDetail(container, route, ctx) {
       el(
         "div",
         { class: "stack xs-gap", style: { minWidth: 0, flex: 1 } },
-        el("strong", { class: "sm" }, SITE_LABELS[site] || site),
+        el("strong", { class: "sm" }, siteLabel(site)),
         iconStatusEl
       ),
       iconUploadBtn,
@@ -788,10 +788,10 @@ export async function renderSiteDetail(container, route, ctx) {
     cardHead(schema.is_curated ? "站点凭据与认证" : "凭据与认证（通用兼容模式）", {
       iconName: "key",
       subtitle: schema.is_curated
-        ? `当前仅展示 ${SITE_LABELS[site] || site} 核心认证项`
+        ? `当前仅展示 ${siteLabel(site)} 核心认证项`
         : "默认展示 Cookie 与账密",
       tooltip: schema.is_curated
-        ? `已按 ${SITE_LABELS[site] || site} 特性精简展示所需字段，其余兼容认证项已收入下方折叠面板。`
+        ? `已按 ${siteLabel(site)} 特性精简展示所需字段，其余兼容认证项已收入下方折叠面板。`
         : "未收录站点默认展示 Cookie 与账密，其他认证字段与 JSON 覆盖见下方折叠面板。",
     }),
     ...renderAuthGroup(authFields),
@@ -816,7 +816,7 @@ export async function renderSiteDetail(container, route, ctx) {
         { class: "fl-card stack" },
         cardHead("站点专属抓取参数", {
           iconName: "zap",
-          subtitle: `针对 ${SITE_LABELS[site] || site} 暴露的常用 gallery-dl 参数`,
+          subtitle: `针对 ${siteLabel(site)} 暴露的常用 gallery-dl 参数`,
         }),
         el(
           "div",
@@ -920,7 +920,7 @@ export async function renderSiteDetail(container, route, ctx) {
           const res = profileId
             ? await api.put(`/api/site-profiles/${encodeURIComponent(profileId)}`, payload)
             : await api.post("/api/site-profiles", { site, ...payload });
-          toast(`已保存「${SITE_LABELS[site] || site} · ${profileName}」（当前 Cookie ${res?.cookie_count ?? 0} 项）`);
+          toast(`已保存「${siteLabel(site)} · ${profileName}」（当前 Cookie ${res?.cookie_count ?? 0} 项）`);
           await ctx?.refreshHeader?.();
           if (!isGone()) {
             if (!profileId && res?.profile?.id) {
@@ -1009,7 +1009,7 @@ export async function renderSiteDetail(container, route, ctx) {
             const ok = await confirmModal({
               title: profileId ? "删除站点配置档案" : "删除站点自定义配置",
               message: profileId
-                ? `确定删除「${SITE_LABELS[site] || site}」下的配置档案「${label}」吗？若当前为默认档案，将自动提升同站点另一个档案为默认。`
+                ? `确定删除「${siteLabel(site)}」下的配置档案「${label}」吗？若当前为默认档案，将自动提升同站点另一个档案为默认。`
                 : `确定清空并移除站点「${site}」在全局配置文件中的独立配置段吗？`,
               okText: "删除配置",
               danger: true,
@@ -1022,7 +1022,7 @@ export async function renderSiteDetail(container, route, ctx) {
               } else {
                 await api.del(`/api/config/site/${encodeURIComponent(site)}`);
               }
-              toast(`已删除「${SITE_LABELS[site] || site} · ${label}」`, "ok");
+              toast(`已删除「${siteLabel(site)} · ${label}」`, "ok");
               await ctx?.refreshHeader?.();
               navigate("#sites");
             } catch (err) {
@@ -1050,7 +1050,7 @@ export async function renderSiteDetail(container, route, ctx) {
     probeResultWrap
   );
 
-  const domains = (healthItem.domains || SITE_DOMAINS[site] || []).join(", ");
+  const domains = (healthItem.domains || siteDomains(site)).join(", ");
   const taskIds = Array.isArray(healthItem.task_ids) ? healthItem.task_ids : [];
   const taskNames = Array.isArray(healthItem.task_names) ? healthItem.task_names : [];
 
@@ -1163,12 +1163,12 @@ export async function renderSiteDetail(container, route, ctx) {
     el(
       "div",
       { class: "page-body" },
-      breadcrumb([{ label: "账号与站点", href: "#sites" }, { label: `${SITE_LABELS[site] || site}${info.name ? ` · ${info.name}` : ""}` }]),
+      breadcrumb([{ label: "账号与站点", href: "#sites" }, { label: `${siteLabel(site)}${info.name ? ` · ${info.name}` : ""}` }]),
       pageHead({
         eyebrow: "Site profile configuration",
         title: [
           headIconSlot,
-          SITE_LABELS[site] || site,
+          siteLabel(site),
           info.name ? el("span", { class: "fl-badge info" }, info.name) : null,
           info.is_default ? el("span", { class: "fl-badge ok" }, "默认") : null,
           healthBadge(healthItem.health || "unknown"),

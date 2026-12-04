@@ -1,5 +1,5 @@
 import { api } from "../api.js";
-import { el, debounce, copyText, detectSiteFromUrl, SITE_LABELS } from "../util.js";
+import { el, debounce, copyText, detectSiteFromUrl, ensureSiteCatalog, siteLabel } from "../util.js";
 import { field, helpTip } from "../ui.js";
 import { icon } from "../icons.js";
 
@@ -110,6 +110,7 @@ export function createDownloadOptions({
   );
 
   function getLocalMatchedSites() {
+    ensureSiteCatalog();
     const out = new Set(Object.keys(state.site_profiles));
     const lines = String(getContextUrls() || "")
       .split(/\r?\n/)
@@ -201,7 +202,7 @@ export function createDownloadOptions({
           "label",
           { class: "dedup-source-chip switch-inline", title: `/data/${archiveName}` },
           cb,
-          el("span", null, `${SITE_LABELS[site] || site} · ${profile.name} (${archiveName})`)
+          el("span", null, `${siteLabel(site)} · ${profile.name} (${archiveName})`)
         );
       })
     );
@@ -251,7 +252,7 @@ export function createDownloadOptions({
         const sel = el(
           "select",
           {
-            "aria-label": `${SITE_LABELS[site] || site} 配置档案`,
+            "aria-label": `${siteLabel(site)} 配置档案`,
             onChange: (e) => {
               const v = e.target.value;
               if (v) {
@@ -279,7 +280,7 @@ export function createDownloadOptions({
           })
         );
         profileSelects.set(site, sel);
-        return field(`${SITE_LABELS[site] || site} (${site})`, sel);
+        return field(`${siteLabel(site)} (${site})`, sel);
       })
     );
     renderDedupSources(sitesHint);
@@ -710,7 +711,7 @@ export function createDownloadOptions({
             el(
               "div",
               { class: "row-actions sm-gap" },
-              el("strong", { class: "xs" }, `${SITE_LABELS[group.site] || group.site} (${group.site})`),
+              el("strong", { class: "xs" }, `${siteLabel(group.site)} (${group.site})`),
               el("span", { class: "fl-badge neutral" }, `档案: ${group.profile_name}`)
             ),
             el(

@@ -41,34 +41,25 @@ from app.site_profiles import (
 )
 from app.site_schema import get_extractor_builtin_defaults, get_site_schema
 
-SITE_DOMAINS: dict[str, list[str]] = {
-    "twitter": ["twitter.com", "x.com"],
-    "bluesky": ["bsky.app"],
-    "pixiv": ["pixiv.net"],
-    "fanbox": ["fanbox.cc"],
-    "patreon": ["patreon.com"],
-    "rule34": ["rule34.xxx"],
-    "instagram": ["instagram.com"],
-    "deviantart": ["deviantart.com"],
-    "danbooru": ["danbooru.donmai.us"],
-    "kemonoparty": ["kemono.su", "kemono.party"],
-    "reddit": ["reddit.com"],
-    "tumblr": ["tumblr.com"],
-    "weibo": ["weibo.com", "weibo.cn"],
-    "gelbooru": ["gelbooru.com"],
-    "e621": ["e621.net"],
-    "misskey": ["misskey.io"],
-    "bilibili": ["bilibili.com"],
-}
+from app.site_catalog import (
+    SITE_CATALOG,
+    SITE_DOMAINS,
+    domain_candidates_for_site,
+    get_site_label,
+)
+from app.site_schema import get_extractor_builtin_defaults, get_site_schema
 
 _DATE_KEY_RE = re.compile(r"(date|time|created|posted|published|updated)", re.IGNORECASE)
 _ISO_SAMPLE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2})?")
+
+
 def get_site_domains(site: str) -> list[str]:
-    """Return known domains for a gallery-dl extractor key."""
-    key = site.strip().lower()
-    if key in SITE_DOMAINS:
-        return list(SITE_DOMAINS[key])
-    return [f"{key}.com", key] if key else []
+    """Return known domains for a gallery-dl extractor key.
+
+    Unknown keys get no domains: guessing ``<key>.com`` produced URLs that 404
+    and made every unrecognized site look like it had a verified homepage.
+    """
+    return domain_candidates_for_site(site)
 
 
 def expand_source_urls(
@@ -1104,67 +1095,8 @@ def parse_gallery_dl_k_output(text: str) -> list[dict[str, Any]]:
 
 
 BUILTIN_EXTRACTORS: dict[str, tuple[str, list[str]]] = {
-    "twitter": ("Twitter / X", ["twitter.com", "x.com"]),
-    "bluesky": ("Bluesky", ["bsky.app", "bsky.social"]),
-    "pixiv": ("Pixiv", ["pixiv.net", "pximg.net"]),
-    "fanbox": ("Pixiv FANBOX", ["fanbox.cc"]),
-    "patreon": ("Patreon", ["patreon.com"]),
-    "rule34": ("Rule34", ["rule34.xxx"]),
-    "instagram": ("Instagram", ["instagram.com"]),
-    "deviantart": ("DeviantArt", ["deviantart.com"]),
-    "danbooru": ("Danbooru", ["danbooru.donmai.us"]),
-    "kemonoparty": ("Kemono", ["kemono.su", "kemono.party", "coomer.su"]),
-    "reddit": ("Reddit", ["reddit.com", "redd.it"]),
-    "tumblr": ("Tumblr", ["tumblr.com"]),
-    "weibo": ("微博 Weibo", ["weibo.com", "weibo.cn"]),
-    "gelbooru": ("Gelbooru", ["gelbooru.com"]),
-    "e621": ("e621", ["e621.net"]),
-    "misskey": ("Misskey", ["misskey.io"]),
-    "bilibili": ("Bilibili", ["bilibili.com", "b23.tv"]),
-    "artstation": ("ArtStation", ["artstation.com"]),
-    "behance": ("Behance", ["behance.net"]),
-    "bunkr": ("Bunkr", ["bunkr.si", "bunkr.cr"]),
-    "catbox": ("Catbox", ["catbox.moe"]),
-    "civitai": ("Civitai", ["civitai.com"]),
-    "coomer": ("Coomer", ["coomer.su"]),
-    "cyberdrop": ("Cyberdrop", ["cyberdrop.me"]),
-    "derpibooru": ("Derpibooru", ["derpibooru.org"]),
-    "ehentai": ("E-Hentai", ["e-hentai.org"]),
-    "exhentai": ("ExHentai", ["exhentai.org"]),
-    "fantia": ("Fantia", ["fantia.jp"]),
-    "flickr": ("Flickr", ["flickr.com"]),
-    "furaffinity": ("Fur Affinity", ["furaffinity.net"]),
-    "hentaifoundry": ("Hentai Foundry", ["hentai-foundry.com"]),
-    "hitomi": ("Hitomi.la", ["hitomi.la"]),
-    "imgur": ("Imgur", ["imgur.com"]),
-    "inkbunny": ("Inkbunny", ["inkbunny.net"]),
-    "iwara": ("Iwara", ["iwara.tv"]),
-    "kemono": ("Kemono", ["kemono.su", "kemono.party"]),
-    "lofter": ("LOFTER", ["lofter.com"]),
-    "mangadex": ("MangaDex", ["mangadex.org"]),
-    "mastodon": ("Mastodon", ["mastodon.social"]),
-    "nhentai": ("nhentai", ["nhentai.net"]),
-    "nijie": ("Nijie", ["nijie.info"]),
-    "paheal": ("Rule34 Paheal", ["rule34.paheal.net"]),
-    "pinterest": ("Pinterest", ["pinterest.com"]),
-    "plurk": ("Plurk", ["plurk.com"]),
-    "poipiku": ("Poipiku", ["poipiku.com"]),
-    "rule34us": ("Rule34.us", ["rule34.us"]),
-    "rule34xyz": ("Rule34.xyz", ["rule34.xyz"]),
-    "safebooru": ("Safebooru", ["safebooru.org"]),
-    "sankaku": ("Sankaku Complex", ["chan.sankakucomplex.com", "sankaku.app"]),
-    "skeb": ("Skeb", ["skeb.jp"]),
-    "subscribestar": ("SubscribeStar", ["subscribestar.adult", "subscribestar.com"]),
-    "threads": ("Threads", ["threads.net"]),
-    "tiktok": ("TikTok", ["tiktok.com"]),
-    "tsumino": ("Tsumino", ["tsumino.com"]),
-    "unsplash": ("Unsplash", ["unsplash.com"]),
-    "vk": ("VK", ["vk.com"]),
-    "wallhaven": ("Wallhaven", ["wallhaven.cc"]),
-    "weasyl": ("Weasyl", ["weasyl.com"]),
-    "xfolio": ("Xfolio", ["xfolio.jp"]),
-    "yandere": ("yande.re", ["yande.re"]),
-    "zerochan": ("Zerochan", ["zerochan.net"]),
+    key: (entry["label"], list(entry["domains"]))
+    for key, entry in SITE_CATALOG.items()
 }
 
 
@@ -1190,7 +1122,7 @@ def list_available_extractors() -> list[dict[str, Any]]:
                 cat,
                 {
                     "site": cat,
-                    "label": BUILTIN_EXTRACTORS.get(cat, (cat,))[0],
+                    "label": get_site_label(cat),
                     "domains": list(SITE_DOMAINS.get(cat, [])),
                 },
             )

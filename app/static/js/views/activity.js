@@ -10,7 +10,7 @@ import {
   fmtDuration,
   relTime,
   debounce,
-  SITE_LABELS,
+  siteLabel,
 } from "../util.js";
 import { navigate } from "../router.js";
 import { pageHead, cardHead, statCard, emptyState } from "../ui.js";
@@ -274,7 +274,7 @@ export async function renderActivity(container, _route, ctx) {
                   "span",
                   { class: "site-health-name" },
                   el("span", { class: `health-dot ${s.health || "unknown"}` }),
-                  el("span", null, SITE_LABELS[s.site] || s.site)
+                  el("span", null, siteLabel(s.site))
                 ),
                 healthBadge(s.health, s.health === "unknown" ? "已配置" : undefined)
               )

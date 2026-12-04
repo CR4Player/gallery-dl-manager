@@ -470,45 +470,111 @@ export function positionPopoverFallback(popEl, triggerEl) {
   });
 }
 
-export const SITE_DOMAINS = {
-  twitter: ["twitter.com", "x.com", "mobile.twitter.com", "pbs.twimg.com", "t.co"],
-  bluesky: ["bsky.app", "bsky.social"],
-  pixiv: ["pixiv.net", "pximg.net"],
-  fanbox: ["fanbox.cc"],
-  patreon: ["patreon.com"],
-  rule34: ["rule34.xxx"],
-  instagram: ["instagram.com"],
-  deviantart: ["deviantart.com"],
-  danbooru: ["danbooru.donmai.us"],
-  kemonoparty: ["kemono.su", "kemono.party", "coomer.su"],
-  reddit: ["reddit.com", "redd.it"],
-  tumblr: ["tumblr.com"],
-  weibo: ["weibo.com", "weibo.cn"],
-  gelbooru: ["gelbooru.com"],
-  e621: ["e621.net"],
-  misskey: ["misskey.io"],
-  bilibili: ["bilibili.com", "b23.tv"],
+/**
+ * Site catalog (labels + domains + aliases) lives on the backend only.
+ * `GET /api/site-schemas` publishes it; we cache one copy per page load so
+ * every label lookup and URL sniff uses the same source as the server.
+ */
+const SITE_CATALOG_ENDPOINT = "/api/site-schemas";
+const SITE_CATALOG_TTL_MS = 10 * 60 * 1000;
+
+let siteCatalog = null;
+let siteCatalogLoadedAt = 0;
+let siteCatalogInflight = null;
+
+// Enough to render the very first paint before the catalog resolves; the
+// authoritative list always replaces this once `ensureSiteCatalog()` settles.
+const BOOTSTRAP_SITES = {
+  twitter: { label: "Twitter / X", domains: ["twitter.com", "x.com"] },
+  pixiv: { label: "Pixiv", domains: ["pixiv.net"] },
+  bluesky: { label: "Bluesky", domains: ["bsky.app"] },
 };
 
-export const SITE_LABELS = {
-  twitter: "Twitter / X",
-  bluesky: "Bluesky",
-  pixiv: "Pixiv",
-  fanbox: "Pixiv FANBOX",
-  patreon: "Patreon",
-  rule34: "Rule34",
-  instagram: "Instagram",
-  deviantart: "DeviantArt",
-  danbooru: "Danbooru",
-  kemonoparty: "Kemono",
-  reddit: "Reddit",
-  tumblr: "Tumblr",
-  weibo: "微博 Weibo",
-  gelbooru: "Gelbooru",
-  e621: "e621",
-  misskey: "Misskey",
-  bilibili: "Bilibili",
-};
+function normalizeCatalog(payload) {
+  const raw = payload && typeof payload === "object" ? payload.catalog : null;
+  if (!raw || typeof raw !== "object") return null;
+  const out = {};
+  for (const [key, entry] of Object.entries(raw)) {
+    if (!entry || typeof entry !== "object") continue;
+    const domains = Array.isArray(entry.domains) ? entry.domains.filter((d) => typeof d === "string" && d) : [];
+    const aliases = Array.isArray(entry.aliases) ? entry.aliases.filter((a) => typeof a === "string" && a) : [];
+    out[key] = {
+      label: typeof entry.label === "string" && entry.label ? entry.label : key,
+      domains,
+      aliases,
+    };
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+/**
+ * Load the site catalog once; concurrent callers share the same request.
+ * Failures fall back to the bootstrap subset so the UI still renders offline.
+ */
+export async function ensureSiteCatalog() {
+  if (siteCatalog && Date.now() - siteCatalogLoadedAt < SITE_CATALOG_TTL_MS) {
+    return siteCatalog;
+  }
+  if (!siteCatalogInflight) {
+    siteCatalogInflight = (async () => {
+      try {
+        const res = await fetch(SITE_CATALOG_ENDPOINT, { credentials: "same-origin" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const parsed = normalizeCatalog(await res.json());
+        if (parsed) {
+          siteCatalog = parsed;
+          siteCatalogLoadedAt = Date.now();
+        }
+      } catch {
+        // Keep whatever we already have (possibly the bootstrap subset).
+      } finally {
+        siteCatalogInflight = null;
+      }
+      return siteCatalog;
+    })();
+  }
+  const loaded = await siteCatalogInflight;
+  return loaded || BOOTSTRAP_SITES;
+}
+
+function currentCatalog() {
+  return siteCatalog || BOOTSTRAP_SITES;
+}
+
+/** site key -> display label. Unknown keys render as-is. */
+export function siteLabel(site, fallback = "") {
+  const key = String(site || "").trim().toLowerCase();
+  if (!key) return fallback;
+  return currentCatalog()[key]?.label || fallback || key;
+}
+
+/** site key -> domains (empty array when the site is unknown). */
+export function siteDomains(site) {
+  const key = String(site || "").trim().toLowerCase();
+  if (!key) return [];
+  return currentCatalog()[key]?.domains || [];
+}
+
+/** Canonical key for an extractor alias (`x` -> `twitter`, `e926` -> `e621`). */
+export function canonicalSite(site) {
+  const key = String(site || "").trim().toLowerCase();
+  if (!key) return "";
+  for (const [canonical, entry] of Object.entries(currentCatalog())) {
+    if (canonical === key || entry.aliases.includes(key)) return canonical;
+  }
+  return key;
+}
+
+/** All canonical site keys currently known. */
+export function siteCatalogKeys() {
+  return Object.keys(currentCatalog());
+}
+
+/** True when the site has a catalog entry (i.e. a real label/domain set). */
+export function isKnownSite(site) {
+  const key = canonicalSite(site);
+  return Boolean(key && Object.prototype.hasOwnProperty.call(currentCatalog(), key));
+}
 
 export function detectSiteFromUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== "string") return "";
@@ -520,8 +586,8 @@ export function detectSiteFromUrl(rawUrl) {
     return "";
   }
   if (!host) return "";
-  for (const [site, domains] of Object.entries(SITE_DOMAINS)) {
-    if (domains.some((d) => host === d || host.endsWith(`.${d}`))) {
+  for (const [site, entry] of Object.entries(currentCatalog())) {
+    if (entry.domains.some((d) => host === d || host.endsWith(`.${d}`))) {
       return site;
     }
   }
