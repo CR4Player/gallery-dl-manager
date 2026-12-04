@@ -38,15 +38,6 @@ export function el(tag, attrs = null, ...children) {
   return node;
 }
 
-export function esc(str) {
-  return String(str ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
-}
-
 export function fmtTime(iso) {
   if (!iso) return "—";
   const d = new Date(iso);

@@ -58,6 +58,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     postprocess_mode TEXT NOT NULL DEFAULT 'inherit',
     postprocess_date_field TEXT NOT NULL DEFAULT '',
     postprocess_command TEXT NOT NULL DEFAULT '',
+    site_profiles_json TEXT NOT NULL DEFAULT '{}',
+    archive_name TEXT NOT NULL DEFAULT '',
     notes TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,

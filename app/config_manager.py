@@ -227,10 +227,6 @@ def build_postprocessor_spec(
     return {"name": "exec", "on": "file", "command": cmd}
 
 
-def make_postprocessor_entry(date_template: str = "", extra_args: str = "") -> dict[str, Any]:
-    return build_postprocessor_spec(mode="builtin", date_template=date_template, extra_args=extra_args)
-
-
 def describe_postprocess_preview(
     mode: str = "builtin",
     date_template: str = "",

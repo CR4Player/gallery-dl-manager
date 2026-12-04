@@ -169,11 +169,6 @@ export function field(labelText, control, { hint = "", tooltip = "", extra = nul
   );
 }
 
-/** Small square icon tile used in site cards. */
-export function iconTile(name, tone = "") {
-  return el("span", { class: `site-icon ${tone}`.trim() }, icon(name, 18));
-}
-
 /** Group of key/value rows. */
 export function metaList(rows = []) {
   return el(
