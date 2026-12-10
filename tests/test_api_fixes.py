@@ -439,6 +439,55 @@ class ApiAndRunnerFixesTests(unittest.TestCase):
         self.assertIn("https://x.com/user2/likes", content)
         self.assertIn("https://bsky.app/profile/alice", content)
 
+    def test_execute_run_persists_downloaded_run_files(self) -> None:
+        mgr = TaskManager(self.db)
+        run_id = mgr.enqueue_adhoc(urls=["https://x.com/user/likes"])
+        dl_prefix = str(self.dl_dir).rstrip("/") + "/"
+
+        class FakeProc:
+            pid = 99998
+            returncode = 0
+
+            def __init__(self):
+                self.stdout = asyncio.StreamReader()
+                self.stdout.feed_data(f"{dl_prefix}twitter/user/img1.jpg\n".encode("utf-8"))
+                self.stdout.feed_data(f"{dl_prefix}twitter/user/vid2.mp4\n".encode("utf-8"))
+                self.stdout.feed_data(f"# {dl_prefix}twitter/user/old.jpg\n".encode("utf-8"))
+                self.stdout.feed_eof()
+
+            async def wait(self):
+                return 0
+
+        async def fake_exec(*_cmd, **_kwargs):
+            return FakeProc()
+
+        with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+            asyncio.run(mgr._execute_run(run_id))
+
+        with self.db.session() as conn:
+            run_row = conn.execute(
+                "SELECT status, exit_code, downloaded_count, skipped_count, error_category, error_summary "
+                "FROM runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+            file_rows = conn.execute(
+                "SELECT file_path, status, created_at FROM run_files WHERE run_id = ? ORDER BY id ASC",
+                (run_id,),
+            ).fetchall()
+
+        self.assertIsNotNone(run_row)
+        self.assertEqual(run_row["status"], "success")
+        self.assertEqual(run_row["exit_code"], 0)
+        self.assertEqual(run_row["downloaded_count"], 2)
+        self.assertEqual(run_row["skipped_count"], 1)
+        self.assertEqual(run_row["error_category"], "")
+        self.assertEqual(run_row["error_summary"], "")
+        self.assertEqual(
+            [row["file_path"] for row in file_rows],
+            [f"{dl_prefix}twitter/user/img1.jpg", f"{dl_prefix}twitter/user/vid2.mp4"],
+        )
+        self.assertTrue(all(row["status"] == "downloaded" and bool(row["created_at"]) for row in file_rows))
+
     @unittest.skipUnless(create_app is not None, "starlette not installed")
     def test_adhoc_retry_preserves_options_and_input_file(self) -> None:
         save_input_file("list1.txt", "https://x.com/u/likes\n")

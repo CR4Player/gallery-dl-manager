@@ -1002,7 +1002,7 @@ class TaskManager:
                 )
                 conn.executemany(
                     "INSERT INTO run_files (run_id, file_path, status, created_at) VALUES (?, ?, 'downloaded', ?)",
-                    [(run_id, fpath, "downloaded", finished_at) for fpath in downloaded_files],
+                    [(run_id, fpath, finished_at) for fpath in downloaded_files],
                 )
                 if run["task_id"] is not None:
                     if status == "success":
