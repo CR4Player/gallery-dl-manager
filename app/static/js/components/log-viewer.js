@@ -10,10 +10,10 @@ function classifyLine(text) {
   if (/\[[^\]]+\]\[error\]/i.test(s) || /^\[err\]/i.test(trimmed) || /\b(ERROR|CRITICAL|FATAL|HTTP\s+401|HTTP\s+403|AuthError|Exception)\b/i.test(s)) {
     return "vlog-err";
   }
-  if (/^\[postprocess\]\[warn\]/i.test(trimmed) || /\[warning\]/i.test(s) || /\b(WARNING|WARN|429|retry)\b/i.test(s)) {
+  if (/^\[postprocess\]\[warn\]/i.test(trimmed) || /^\[dedup\]\[warn\]/i.test(trimmed) || /\[warning\]/i.test(s) || /\b(WARNING|WARN|429|retry)\b/i.test(s)) {
     return "vlog-warn";
   }
-  if (/^\s*#\s+/.test(s) || /^\[postprocess\]\[skip\]/i.test(trimmed) || /^\[skip\]/i.test(trimmed) || /\b(skip|skipped|abort|already exists)\b/i.test(s)) {
+  if (/^\s*#\s+/.test(s) || /^\[postprocess\]\[skip\]/i.test(trimmed) || /^\[dedup\]\[delete\]/i.test(trimmed) || /^\[skip\]/i.test(trimmed) || /\b(skip|skipped|abort|already exists)\b/i.test(s)) {
     return "vlog-skip";
   }
   if (/^\[postprocess\]\[ok\]/i.test(trimmed) || /^\s*\/[^\s]+/.test(s) || /^\s*[A-Za-z]:\\[^\s]+/.test(s) || /\b(100%|saved|downloaded)\b/i.test(s) || /^\+\s/.test(trimmed)) {

@@ -24,6 +24,7 @@ DEFAULT_GLOBAL_SETTINGS = {
     "log_retention_days": 30,
     "postprocess_default_sites": ["twitter"],
     "scheduler_paused": False,
+    "payload_dedup_enabled": True,
 }
 
 SENSITIVE_KEYS = {
@@ -481,6 +482,9 @@ def get_app_settings(db: Database) -> dict[str, Any]:
     paused = stored.get("scheduler_paused")
     if paused is not None:
         result["scheduler_paused"] = paused == "1"
+    dedup_raw = stored.get("payload_dedup_enabled")
+    if dedup_raw is not None:
+        result["payload_dedup_enabled"] = dedup_raw.strip().lower() not in ("0", "false", "no", "off")
     return result
 
 

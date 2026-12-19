@@ -35,6 +35,7 @@ from app.config_manager import (
     write_private_text,
 )
 from app.db import Database, get_data_dir, utc_now_iso
+from app.dedup import dedup_downloaded_files
 from app.insights import match_sites
 from app.site_profiles import (
     parse_dedup_profile_ids,
@@ -180,6 +181,10 @@ def parse_gallery_dl_line(line: str, download_dir: str | Path = "/gallery-dl") -
         return {"kind": "postprocess_warn", "text": text}
     if stripped.startswith("[postprocess][skip]"):
         return {"kind": "postprocess_skip", "text": text}
+    if stripped.startswith("[dedup][delete]"):
+        return {"kind": "dedup_deleted", "text": text}
+    if stripped.startswith("[dedup][warn]"):
+        return {"kind": "dedup_warn", "text": text}
 
     if stripped.startswith("# "):
         candidate = stripped[2:].strip()
@@ -965,6 +970,32 @@ class TaskManager:
             elif archive_success_message:
                 write_and_emit(archive_success_message)
 
+            dedup_deleted_count = 0
+            dedup_deleted_paths: set[str] = set()
+            if not simulate and downloaded_files and settings.get("payload_dedup_enabled", True):
+                try:
+                    dedup_res = await asyncio.to_thread(
+                        dedup_downloaded_files,
+                        self.db,
+                        downloaded_files,
+                        download_dir=dl_dir,
+                        delete_duplicates=True,
+                    )
+                    for item in dedup_res["deleted"]:
+                        dedup_deleted_paths.add(item["file_path"])
+                        dedup_deleted_count += 1
+                        write_and_emit(
+                            f"[dedup][delete] 同站点载荷重复，已删除 {item['file_path']}（与已有文件一致: {item['matched_path']}）"
+                        )
+                    for err_s in dedup_res["errors"]:
+                        write_and_emit(f"[dedup][warn] {err_s}")
+                    if dedup_deleted_count > 0:
+                        write_and_emit(
+                            f"[dedup] 同站点精确去重完成：保留 {len(dedup_res['kept'])} 个，自动删除重复 {dedup_deleted_count} 个"
+                        )
+                except Exception as exc:
+                    write_and_emit(f"[dedup][warn] 载荷去重异常，已跳过: {exc}")
+
             cancelled = run_id in self.cancelled_runs
             self.cancelled_runs.discard(run_id)
             duration_sec = round(time.monotonic() - t0, 2)
@@ -973,8 +1004,9 @@ class TaskManager:
             status, error_category, error_summary = classify_run_result(
                 exit_code, errors, len(downloaded_files), cancelled
             )
+            dedup_part = f", 去重删除={dedup_deleted_count}" if dedup_deleted_count > 0 else ""
             write_and_emit(
-                f"[{datetime.now().astimezone():%F %T %Z}] ===== 执行结束: status={status}, exit={exit_code}, 新增={len(downloaded_files)}, 跳过={skipped_count}, 耗时={duration_sec:.1f}s ====="
+                f"[{datetime.now().astimezone():%F %T %Z}] ===== 执行结束: status={status}, exit={exit_code}, 新增={len(downloaded_files)}, 跳过={skipped_count}{dedup_part}, 耗时={duration_sec:.1f}s ====="
             )
 
             with self.db.session() as conn:
@@ -983,7 +1015,7 @@ class TaskManager:
                     UPDATE runs
                     SET status = ?, exit_code = ?, finished_at = ?, duration_sec = ?,
                         downloaded_count = ?, skipped_count = ?, postprocess_ok = ?, postprocess_warn = ?,
-                        error_summary = ?, error_category = ?
+                        dedup_deleted_count = ?, error_summary = ?, error_category = ?
                     WHERE id = ?
                     """,
                     (
@@ -995,14 +1027,23 @@ class TaskManager:
                         skipped_count,
                         postprocess_ok,
                         postprocess_warn,
+                        dedup_deleted_count,
                         error_summary,
                         error_category,
                         run_id,
                     ),
                 )
                 conn.executemany(
-                    "INSERT INTO run_files (run_id, file_path, status, created_at) VALUES (?, ?, 'downloaded', ?)",
-                    [(run_id, fpath, finished_at) for fpath in downloaded_files],
+                    "INSERT INTO run_files (run_id, file_path, status, created_at) VALUES (?, ?, ?, ?)",
+                    [
+                        (
+                            run_id,
+                            fpath,
+                            "deduplicated" if str(Path(fpath).resolve()) in dedup_deleted_paths or fpath in dedup_deleted_paths else "downloaded",
+                            finished_at,
+                        )
+                        for fpath in downloaded_files
+                    ],
                 )
                 if run["task_id"] is not None:
                     if status == "success":
@@ -1030,6 +1071,7 @@ class TaskManager:
                     "skipped_count": skipped_count,
                     "postprocess_ok": postprocess_ok,
                     "postprocess_warn": postprocess_warn,
+                    "dedup_deleted_count": dedup_deleted_count,
                     "duration_sec": duration_sec,
                 },
             )

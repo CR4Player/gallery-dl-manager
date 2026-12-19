@@ -66,6 +66,7 @@ from app.config_manager import (
     write_private_text,
 )
 from app.db import Database, get_data_dir, utc_now_iso
+from app.dedup import PayloadIndexManager, clean_duplicate_files, list_duplicate_groups
 from app.runner import DEFAULT_LOG_TAIL_LINES, MAX_LOG_TAIL_LINES, TaskManager, tail_log_lines
 from app.site_profiles import (
     create_site_profile,
@@ -441,6 +442,7 @@ def _run_row_to_dict(row: Any) -> dict[str, Any]:
         "skipped_count": row["skipped_count"],
         "postprocess_ok": row["postprocess_ok"],
         "postprocess_warn": row["postprocess_warn"],
+        "dedup_deleted_count": row["dedup_deleted_count"] if "dedup_deleted_count" in row.keys() else 0,
         "error_summary": row["error_summary"],
         "error_category": row["error_category"],
         "created_at": row["created_at"],
@@ -451,6 +453,7 @@ def create_app(db: Database | None = None) -> Starlette:
     database = db if db is not None else Database()
     auth = AuthManager(database)
     manager = TaskManager(database)
+    dedup_indexer = PayloadIndexManager(database)
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
@@ -466,6 +469,7 @@ def create_app(db: Database | None = None) -> Starlette:
         try:
             yield
         finally:
+            dedup_indexer.stop()
             await manager.stop()
 
     def _run_with_live(row: Any) -> dict[str, Any]:
@@ -1467,6 +1471,9 @@ def create_app(db: Database | None = None) -> Starlette:
         database.set_setting("global_proxy", global_proxy)
         database.set_setting("max_concurrency", str(max_concurrency))
         database.set_setting("log_retention_days", str(log_retention_days))
+        if "payload_dedup_enabled" in body:
+            dedup_enabled = _parse_bool(body.get("payload_dedup_enabled"), "payload_dedup_enabled", True)
+            database.set_setting("payload_dedup_enabled", "1" if dedup_enabled else "0")
         manager.reconfigure_concurrency(max_concurrency)
 
         site_cfgs = get_postprocess_site_configs(database, pp_sites)
@@ -2516,6 +2523,62 @@ def create_app(db: Database | None = None) -> Starlette:
             },
         )
 
+    async def api_dedup_status(request: Request) -> Response:
+        if err := _guard_api(request):
+            return err
+        status = await asyncio.to_thread(dedup_indexer.get_status)
+        return JSONResponse(status)
+
+    async def api_dedup_index(request: Request) -> Response:
+        if err := _guard_api(request):
+            return err
+        site = ""
+        try:
+            raw_body = await request.body()
+            if raw_body.strip():
+                body = json.loads(raw_body)
+                if not isinstance(body, dict):
+                    return JSONResponse({"error": "请求体必须是 JSON 对象"}, status_code=400)
+                site = str(body.get("site", "") or "").strip()
+        except json.JSONDecodeError:
+            return JSONResponse({"error": "JSON 格式无效"}, status_code=400)
+        try:
+            res = dedup_indexer.start_index(site_filter=site)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse(res)
+
+    async def api_dedup_groups(request: Request) -> Response:
+        if err := _guard_api(request):
+            return err
+        site = str(request.query_params.get("site", "") or "").strip()
+        raw_limit = str(request.query_params.get("limit", "200") or "200").strip()
+        try:
+            limit = max(1, min(500, int(raw_limit)))
+        except ValueError:
+            return JSONResponse({"error": "limit 参数无效"}, status_code=400)
+        data = await asyncio.to_thread(list_duplicate_groups, database, site=site, limit=limit)
+        return JSONResponse(data)
+
+    async def api_dedup_clean(request: Request) -> Response:
+        if err := _guard_api(request):
+            return err
+        body = await _read_json_object(request)
+        site = str(body.get("site", "") or "").strip()
+        all_same_site = _parse_bool(body.get("all_same_site"), "all_same_site", False) if "all_same_site" in body else False
+        raw_paths = body.get("file_paths")
+        file_paths = [str(p) for p in raw_paths] if isinstance(raw_paths, list) else []
+        if not all_same_site and not file_paths:
+            return JSONResponse({"error": "请指定要清理的文件列表或启用 all_same_site"}, status_code=400)
+        res = await asyncio.to_thread(
+            clean_duplicate_files,
+            database,
+            file_paths=file_paths,
+            site=site,
+            all_same_site=all_same_site,
+        )
+        return JSONResponse({"ok": True, **res})
+
     routes = [
         Route("/health", health, methods=["GET"]),
         Route("/", page_index, methods=["GET"]),
@@ -2582,6 +2645,10 @@ def create_app(db: Database | None = None) -> Starlette:
         Route("/api/twitter-sync/scan-disk", api_twitter_sync_scan_disk, methods=["POST"]),
         Route("/api/twitter-sync/import-like-js", api_twitter_sync_import_like_js, methods=["POST"]),
         Route("/api/twitter-sync/userscript.user.js", api_twitter_sync_userscript, methods=["GET"]),
+        Route("/api/dedup/status", api_dedup_status, methods=["GET"]),
+        Route("/api/dedup/index", api_dedup_index, methods=["POST"]),
+        Route("/api/dedup/groups", api_dedup_groups, methods=["GET"]),
+        Route("/api/dedup/clean", api_dedup_clean, methods=["POST"]),
         Route("/api/notifications", api_notifications_get, methods=["GET"]),
         Route("/api/notifications", api_notifications_put, methods=["PUT"]),
         Route("/api/notifications/test", api_notifications_test, methods=["POST"]),

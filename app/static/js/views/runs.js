@@ -184,7 +184,9 @@ export async function renderRuns(container, route, ctx) {
     const filesList = Array.isArray(detail?.files) ? detail.files : [];
     const isLive = ACTIVE_STATUSES.has(run.status);
 
-    const statDownloaded = el("strong", null, String(run.downloaded_count ?? 0));
+    const dedupDeletedInit = Number(run.dedup_deleted_count ?? 0);
+    const fmtDownloaded = (dlCnt, ddCnt) => (ddCnt > 0 ? `${dlCnt}（去重删 ${ddCnt}）` : String(dlCnt));
+    const statDownloaded = el("strong", null, fmtDownloaded(run.downloaded_count ?? 0, dedupDeletedInit));
     const statSkipped = el("strong", null, String(run.skipped_count ?? 0));
     const statWarn = el("strong", null, String(run.postprocess_warn ?? 0));
     const statDuration = el("strong", null, isLive ? "进行中" : fmtDuration(run.duration_sec));
@@ -306,7 +308,9 @@ export async function renderRuns(container, route, ctx) {
       truncNotice.classList.add("hidden");
     }
 
-    const liveFiles = filesList.map((f) => f.file_path || "").filter(Boolean);
+    const liveFiles = filesList
+      .filter((f) => f && f.file_path)
+      .map((f) => ({ file_path: f.file_path, status: f.status || "downloaded" }));
     let showAllFiles = false;
     const filesSummaryEl = el("summary", { class: "fl-expander-head" }, `本次下载文件清单 (${liveFiles.length})`);
     const filesBodyEl = el("div", { class: "fl-expander-body stack xs-gap", style: { maxBlockSize: "240px", overflow: "auto" } });
@@ -320,7 +324,14 @@ export async function renderRuns(container, route, ctx) {
       filesCard.classList.remove("hidden");
       filesSummaryEl.textContent = `本次下载文件清单 (${liveFiles.length})`;
       const limit = showAllFiles ? liveFiles.length : 100;
-      const nodes = liveFiles.slice(0, limit).map((fp) => el("div", { class: "file-path-row" }, el("span", null, fp)));
+      const nodes = liveFiles.slice(0, limit).map((item) =>
+        el(
+          "div",
+          { class: "file-path-row" },
+          el("span", null, item.file_path),
+          item.status === "deduplicated" ? el("span", { class: "fl-badge warn" }, "去重已删") : null
+        )
+      );
       if (!showAllFiles && liveFiles.length > 100) {
         nodes.push(
           el(
@@ -436,10 +447,13 @@ export async function renderRuns(container, route, ctx) {
           const lines = d.lines || (d.line !== undefined ? [d.line] : []);
           if (lines.length) viewer.appendLines(lines);
         } else if (d.type === "file" && d.file_path) {
-          liveFiles.push(d.file_path);
+          liveFiles.push({ file_path: d.file_path, status: "downloaded" });
           renderFilesCard();
         } else if (d.type === "stats") {
-          if (d.downloaded_count !== undefined) statDownloaded.textContent = String(d.downloaded_count);
+          if (d.downloaded_count !== undefined) {
+            const dd = d.dedup_deleted_count !== undefined ? Number(d.dedup_deleted_count) : dedupDeletedInit;
+            statDownloaded.textContent = fmtDownloaded(d.downloaded_count, dd);
+          }
           if (d.skipped_count !== undefined) statSkipped.textContent = String(d.skipped_count);
           if (d.postprocess_warn !== undefined) statWarn.textContent = String(d.postprocess_warn);
           if (d.duration_sec !== undefined) statDuration.textContent = fmtDuration(d.duration_sec);

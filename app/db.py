@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS runs (
     skipped_count INTEGER NOT NULL DEFAULT 0,
     postprocess_ok INTEGER NOT NULL DEFAULT 0,
     postprocess_warn INTEGER NOT NULL DEFAULT 0,
+    dedup_deleted_count INTEGER NOT NULL DEFAULT 0,
     error_summary TEXT NOT NULL DEFAULT '',
     error_category TEXT NOT NULL DEFAULT '',
     log_file TEXT NOT NULL DEFAULT '',
@@ -146,6 +147,16 @@ CREATE TABLE IF NOT EXISTS site_profiles (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS media_payload_hashes (
+    file_path TEXT PRIMARY KEY,
+    site TEXT NOT NULL DEFAULT '',
+    payload_sha256 TEXT NOT NULL,
+    payload_size INTEGER NOT NULL DEFAULT 0,
+    file_size INTEGER NOT NULL DEFAULT 0,
+    mtime_ns INTEGER NOT NULL DEFAULT 0,
+    indexed_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_runs_created_at ON runs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_task_id_desc ON runs(task_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, id DESC);
@@ -154,6 +165,7 @@ CREATE INDEX IF NOT EXISTS idx_notification_logs_created_at ON notification_logs
 CREATE INDEX IF NOT EXISTS idx_twitter_liked_ids_source ON twitter_liked_ids(source);
 CREATE INDEX IF NOT EXISTS idx_tw_prof_liked_source ON twitter_profile_liked_ids(profile_id, source);
 CREATE INDEX IF NOT EXISTS idx_site_profiles_site ON site_profiles(site);
+CREATE INDEX IF NOT EXISTS idx_media_payload_site_sha ON media_payload_hashes(site, payload_sha256);
 """
 
 
@@ -213,9 +225,12 @@ class Database:
             run_cols = {r["name"] for r in conn.execute("PRAGMA table_info(runs)").fetchall()}
             if "adhoc_opts_json" not in run_cols:
                 conn.execute("ALTER TABLE runs ADD COLUMN adhoc_opts_json TEXT NOT NULL DEFAULT ''")
+            if "dedup_deleted_count" not in run_cols:
+                conn.execute("ALTER TABLE runs ADD COLUMN dedup_deleted_count INTEGER NOT NULL DEFAULT 0")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_task_id_desc ON runs(task_id, id DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, id DESC)")
             conn.execute("DROP INDEX IF EXISTS idx_runs_task_id")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_media_payload_site_sha ON media_payload_hashes(site, payload_sha256)")
             now = utc_now_iso()
             # Mark stale running/queued runs from unexpected container exit as cancelled.
             conn.execute(

@@ -6,6 +6,7 @@ import { renderTwitterSyncTab } from "./twitter-sync.js";
 
 const TABS = [
   { id: "general", label: "全局与代理", icon: "settings" },
+  { id: "dedup", label: "载荷去重", icon: "layers" },
   { id: "auth", label: "访问控制", icon: "lock" },
   { id: "notifications", label: "通知渠道", icon: "bell" },
   { id: "twitter-sync", label: "X / Twitter 同步", icon: "activity" },
@@ -123,6 +124,8 @@ export async function renderSettings(container, route, ctx) {
   const isStale = isGone;
   if (activeTab === "general") {
     await renderGeneralTab(bodyEl, ctx, isStale);
+  } else if (activeTab === "dedup") {
+    await renderDedupTab(bodyEl, isStale);
   } else if (activeTab === "auth") {
     await renderAuthTab(bodyEl, isStale);
   } else if (activeTab === "notifications") {
@@ -167,6 +170,12 @@ async function renderGeneralTab(root, ctx, isStale = () => false) {
     type: "text",
     value: Array.isArray(settings.postprocess_default_sites) ? settings.postprocess_default_sites.join(", ") : "twitter",
     placeholder: "例如 twitter, bluesky",
+  });
+  const dedupToggle = el("input", {
+    type: "checkbox",
+    role: "switch",
+    switch: true,
+    checked: settings.payload_dedup_enabled !== false,
   });
 
   const proxyStatus = el("div", { class: "hint hidden" });
@@ -223,6 +232,7 @@ async function renderGeneralTab(root, ctx, isStale = () => false) {
               retries: Number(retriesIn.value || 4),
               timeout: Number(timeoutIn.value || 30),
               postprocess_default_sites: ppSites,
+              payload_dedup_enabled: Boolean(dedupToggle.checked),
             });
             toast("已保存全局设置并生成配置快照");
             await ctx?.refreshHeader?.();
@@ -262,6 +272,14 @@ async function renderGeneralTab(root, ctx, isStale = () => false) {
         tooltip: "单位秒；数值过小可能导致大视频或慢速节点下载中断。",
       }),
       settingRow("默认开启 ExifTool 的站点", "逗号分隔，如 twitter, bluesky", ppSitesIn),
+      settingRow(
+        "同站点载荷精确去重",
+        "忽略 EXIF / QuickTime 时间差异，下载时命中同站点重复直接删除并记录日志",
+        dedupToggle,
+        {
+          tooltip: "仅在同站点内比对剥离元数据后的纯媒体载荷 SHA-256（JPEG/PNG/WebP/MP4），不影响跨站点文件，并保留 archive 记录防止重复下载。",
+        }
+      ),
       el("div", { class: "row-actions", style: { justifyContent: "flex-end" } }, saveBtn)
     )
   );
@@ -953,4 +971,245 @@ async function renderCookiesTab(root, isStale = () => false) {
       )
     )
   );
+}
+
+async function renderDedupTab(root, isStale = () => false) {
+  let siteFilter = "";
+  let pollTimer = null;
+
+  const stopPolling = () => {
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  };
+
+  async function loadAndRender() {
+    if (isStale()) {
+      stopPolling();
+      return;
+    }
+    let status = null;
+    let groupsRes = null;
+    try {
+      const qs = siteFilter ? `?site=${encodeURIComponent(siteFilter)}&limit=100` : "?limit=100";
+      [status, groupsRes] = await Promise.all([
+        api.get("/api/dedup/status"),
+        api.get(`/api/dedup/groups${qs}`),
+      ]);
+    } catch (err) {
+      if (isStale()) return;
+      root.replaceChildren(
+        infoBar({ tone: "danger", title: "载入载荷去重状态失败", body: err.message })
+      );
+      return;
+    }
+    if (isStale()) return;
+
+    const bySite = status?.by_site || {};
+    const siteKeys = Object.keys(bySite).sort();
+    const groups = Array.isArray(groupsRes?.groups) ? groupsRes.groups : [];
+    const totalDupFiles = Number(groupsRes?.total_duplicate_files ?? status?.duplicate_files ?? 0);
+    const reclaimBytes = Number(groupsRes?.reclaimable_bytes ?? status?.reclaimable_bytes ?? 0);
+    const isRunning = Boolean(status?.running);
+
+    const statsCard = el(
+      "section",
+      { class: "fl-card stack" },
+      cardHead("同站点载荷哈希索引", {
+        iconName: "layers",
+        subtitle: "剥离 EXIF / QuickTime 元数据后计算纯媒体载荷 SHA-256，仅同站点内比对",
+      }),
+      el(
+        "div",
+        { class: "mini-stats-grid cols-4" },
+        el("div", { class: "mini-stat" }, el("span", { class: "muted xs" }, "已索引文件数"), el("strong", null, String(status?.total_indexed ?? 0))),
+        el("div", { class: "mini-stat" }, el("span", { class: "muted xs" }, "覆盖站点数"), el("strong", null, String(siteKeys.length))),
+        el("div", { class: "mini-stat" }, el("span", { class: "muted xs" }, "同站点重复组"), el("strong", null, String(groupsRes?.total_groups ?? status?.duplicate_groups ?? 0))),
+        el("div", { class: "mini-stat" }, el("span", { class: "muted xs" }, "可释放空间"), el("strong", null, fmtBytes(reclaimBytes)))
+      )
+    );
+
+    if (isRunning) {
+      statsCard.appendChild(
+        infoBar({
+          tone: "info",
+          title: `正在增量建立索引${status.site_filter ? ` (${status.site_filter})` : ""}…`,
+          body: `已扫描 ${status.scanned ?? 0} 个文件 · 新建/更新 ${status.indexed ?? 0} · 未变动跳过 ${status.skipped_unchanged ?? 0} · 异常 ${status.errors ?? 0}`,
+        })
+      );
+    } else if (status?.last_error) {
+      statsCard.appendChild(
+        infoBar({ tone: "warn", title: "上次索引存在异常", body: status.last_error })
+      );
+    } else if (status?.finished_at) {
+      statsCard.appendChild(
+        el(
+          "div",
+          { class: "hint" },
+          `上次索引完成：${fmtTimeShort(status.finished_at)} · 扫描 ${status.scanned ?? 0}，新增/更新 ${status.indexed ?? 0}，跳过未变 ${status.skipped_unchanged ?? 0}，清理失效 ${status.pruned_missing ?? 0}`
+        )
+      );
+    }
+
+    const siteSelect = el(
+      "select",
+      {
+        "aria-label": "按站点筛选重复组",
+        onChange: async (e) => {
+          siteFilter = e.target.value;
+          await loadAndRender();
+        },
+      },
+      el("option", { value: "", selected: siteFilter === "" }, "全部站点"),
+      ...siteKeys.map((k) => el("option", { value: k, selected: siteFilter === k }, `${k} (${bySite[k]})`))
+    );
+
+    const indexBtn = el(
+      "button",
+      {
+        type: "button",
+        class: "fl-btn accent sm",
+        disabled: isRunning,
+        onClick: async () => {
+          try {
+            const res = await api.post("/api/dedup/index", { site: siteFilter });
+            toast(res?.already_running ? "索引任务已在运行中" : "已启动后台增量索引");
+            await loadAndRender();
+          } catch (err) {
+            toast(`启动索引失败：${err.message}`, "danger");
+          }
+        },
+      },
+      icon("refresh", 14),
+      isRunning ? "索引进行中…" : "增量建立/刷新索引"
+    );
+
+    const refreshBtn = el(
+      "button",
+      {
+        type: "button",
+        class: "fl-btn sm",
+        onClick: () => loadAndRender(),
+      },
+      icon("rotate-ccw", 14),
+      "刷新"
+    );
+
+    const cleanAllBtn = el(
+      "button",
+      {
+        type: "button",
+        class: "fl-btn danger sm",
+        disabled: isRunning || totalDupFiles === 0,
+        onClick: async (e) => {
+          const scopeText = siteFilter ? `站点 ${siteFilter}` : "所有站点（各自站点内）";
+          const ok = await confirmModal({
+            title: "清理同站点重复文件",
+            message: `确定直接删除 ${scopeText} 的 ${totalDupFiles} 个重复文件（预计释放 ${fmtBytes(reclaimBytes)}）吗？每组会保留最早的主副本。`,
+            okText: "确认删除",
+            danger: true,
+            anchor: e.currentTarget,
+          });
+          if (!ok) return;
+          cleanAllBtn.disabled = true;
+          try {
+            const res = await api.post("/api/dedup/clean", { all_same_site: true, site: siteFilter });
+            toast(`已删除 ${res?.deleted_count ?? 0} 个重复文件，释放 ${fmtBytes(res?.freed_bytes ?? 0)}`, "ok");
+            await loadAndRender();
+          } catch (err) {
+            toast(`清理失败：${err.message}`, "danger");
+            cleanAllBtn.disabled = false;
+          }
+        },
+      },
+      icon("trash", 14),
+      `一键清理重复 (${totalDupFiles})`
+    );
+
+    const groupsCard = el(
+      "section",
+      { class: "fl-card stack sm-gap" },
+      cardHead("同站点重复载荷分组", {
+        iconName: "file-text",
+        subtitle: "每组保留最小推文 ID（或最早记录）作为主副本，仅列出最多前 100 组",
+        actions: [siteSelect, indexBtn, refreshBtn, cleanAllBtn],
+      })
+    );
+
+    if (!groups.length) {
+      groupsCard.appendChild(
+        emptyState({
+          iconName: "check-circle",
+          title: status?.total_indexed ? "当前未发现同站点重复文件" : "尚未建立载荷哈希索引",
+          desc: status?.total_indexed
+            ? "所有已索引文件的纯媒体载荷在各自站点内均唯一。"
+            : "点击上方「增量建立/刷新索引」扫描下载目录，之后新下载文件会自动实时去重。",
+        })
+      );
+    } else {
+      for (const grp of groups) {
+        const dupPaths = (grp.duplicates || []).map((d) => d.file_path);
+        const delGrpBtn = el(
+          "button",
+          {
+            type: "button",
+            class: "fl-btn subtle xs",
+            onClick: async (e) => {
+              const ok = await confirmModal({
+                title: "删除该组重复项",
+                message: `保留主副本，删除该组 ${dupPaths.length} 个重复文件？`,
+                okText: "删除",
+                danger: true,
+                anchor: e.currentTarget,
+              });
+              if (!ok) return;
+              try {
+                const res = await api.post("/api/dedup/clean", { file_paths: dupPaths });
+                toast(`已删除 ${res?.deleted_count ?? 0} 个文件`, "ok");
+                await loadAndRender();
+              } catch (err) {
+                toast(`删除失败：${err.message}`, "danger");
+              }
+            },
+          },
+          icon("trash", 13),
+          `删除重复 (${dupPaths.length})`
+        );
+        groupsCard.appendChild(
+          el(
+            "div",
+            { class: "stack xs-gap", style: { padding: "10px 12px", border: "1px solid var(--border-subtle, #e2e8f0)", borderRadius: "8px" } },
+            el(
+              "div",
+              { class: "row-actions", style: { justifyContent: "space-between", flexWrap: "wrap" } },
+              el(
+                "div",
+                { class: "row-actions", style: { gap: "8px" } },
+                el("span", { class: "fl-badge neutral" }, grp.site || "(root)"),
+                el("span", { class: "muted xs mono" }, String(grp.payload_sha256 || "").slice(0, 12)),
+                el("span", { class: "muted xs" }, `载荷 ${fmtBytes(grp.payload_size || 0)} · 可释放 ${fmtBytes(grp.reclaimable_bytes || 0)}`)
+              ),
+              delGrpBtn
+            ),
+            el("div", { class: "file-path-row" }, el("span", { class: "fl-badge ok" }, "保留"), el("span", null, grp.keep?.file_path || "")),
+            ...(grp.duplicates || []).map((dup) =>
+              el("div", { class: "file-path-row" }, el("span", { class: "fl-badge warn" }, "重复"), el("span", null, dup.file_path))
+            )
+          )
+        );
+      }
+    }
+
+    root.replaceChildren(el("div", { class: "stack" }, statsCard, groupsCard));
+
+    stopPolling();
+    if (isRunning && !isStale()) {
+      pollTimer = setTimeout(() => {
+        if (!isStale()) loadAndRender();
+      }, 2000);
+    }
+  }
+
+  await loadAndRender();
 }
