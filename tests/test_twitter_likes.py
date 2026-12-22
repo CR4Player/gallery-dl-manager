@@ -134,7 +134,7 @@ class TwitterLikesTests(unittest.TestCase):
     def test_render_userscript(self) -> None:
         script = render_userscript("http://192.0.2.10:8766/", "abc_token_123", "192.0.2.10")
         self.assertIn("==UserScript==", script)
-        self.assertIn("// @version      2.0.0", script)
+        self.assertIn("// @version      2.1.0", script)
         self.assertIn('"http://192.0.2.10:8766"', script)
         self.assertIn('"abc_token_123"', script)
         self.assertIn("// @connect      192.0.2.10", script)
@@ -144,6 +144,9 @@ class TwitterLikesTests(unittest.TestCase):
         self.assertIn("rgb(168, 85, 247)", script)
         self.assertIn("M20.884 13.19", script)
         self.assertIn("gdlmOrigD", script)
+        self.assertIn("gdlm-icon-heart-fill", script)
+        self.assertIn("icon-person", script)
+        self.assertIn("classifyHeartButton", script)
         self.assertNotIn("gdlm-archived-tag", script)
         self.assertNotIn("已存", script)
 

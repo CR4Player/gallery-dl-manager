@@ -523,8 +523,8 @@ def render_userscript(server_url: str, token: str, connect_host: str = "") -> st
     return f"""// ==UserScript==
 // @name         gallery-dl-manager X 永久红心同步
 // @namespace    gallery-dl-manager
-// @version      2.0.0
-// @description  支持多 Twitter 凭据隔离同步、勾选显示的凭据点赞记录，并严格校验当前登录 X 账号后才回传点赞
+// @version      2.1.0
+// @description  支持多 Twitter 凭据隔离同步、勾选显示的凭据点赞记录，适配 X 新旧两版网页端 DOM，并严格校验当前登录 X 账号后才回传点赞
 // @match        https://x.com/*
 // @match        https://twitter.com/*
 // @grant        GM_xmlhttpRequest
@@ -545,12 +545,16 @@ def render_userscript(server_url: str, token: str, connect_host: str = "") -> st
   const STORE_NAME = "ids";
   const SYNC_INTERVAL_MS = 30 * 60 * 1000;
   const SOLID_HEART_PATH = "M20.884 13.19c-1.351 2.48-4.001 5.12-8.379 7.67l-.503.3-.504-.3c-4.379-2.55-7.029-5.19-8.382-7.67-1.36-2.5-1.41-4.86-.514-6.67.887-1.79 2.647-2.91 4.601-3.01 1.651-.09 3.368.56 4.798 2.01 1.429-1.45 3.146-2.1 4.796-2.01 1.954.1 3.714 1.22 4.601 3.01.896 1.81.846 4.17-.514 6.67z";
+  const NEW_SOLID_HEART_PATH = "M21.33 13.14c-1.42 2.61-4.2 5.4-8.82 8.09l-.5.29-.51-.3c-4.62-2.68-7.4-5.47-8.83-8.08S1.2 8.05 2.13 6.16a5.7 5.7 0 0 1 4.81-3.15c1.74-.09 3.55.6 5.06 2.15A6.6 6.6 0 0 1 17.06 3a5.7 5.7 0 0 1 4.81 3.15c.94 1.9.89 4.36-.54 6.98";
+  const SOLID_HEART_SYMBOL_ID = "gdlm-icon-heart-fill";
   const RESERVED_PATHS = new Set(["home", "explore", "notifications", "messages", "i", "settings", "search", "compose", "bookmarks", "lists", "communities"]);
 
   GM_addStyle(`
+    .gdlm-archived-like,
     [data-testid="like"].gdlm-archived-like {{
       color: rgb(168, 85, 247) !important;
     }}
+    .gdlm-archived-like svg,
     [data-testid="like"].gdlm-archived-like svg {{
       color: rgb(168, 85, 247) !important;
       fill: rgb(168, 85, 247) !important;
@@ -709,7 +713,9 @@ def render_userscript(server_url: str, token: str, connect_host: str = "") -> st
     }}
 
     let accountHandle = "";
-    const profLink = document.querySelector('a[data-testid="AppTabBar_Profile_Link"]');
+    const profLink =
+      document.querySelector('a[data-testid="AppTabBar_Profile_Link"]') ||
+      document.querySelector('svg[data-icon="icon-person"], svg[data-icon="icon-person-fill"]')?.closest("a[href]");
     const href = profLink ? String(profLink.getAttribute("href") || "") : "";
     const hm = href.match(/^\\/([A-Za-z0-9_]{{1,32}})\\/?$/);
     if (hm && !RESERVED_PATHS.has(hm[1].toLowerCase())) {{
@@ -875,6 +881,10 @@ def render_userscript(server_url: str, token: str, connect_host: str = "") -> st
 
       const targetIds = getEffectiveProfileIds(acc);
       if (!targetIds.length) {{
+        // Background sync before account identity is ready (e.g. cold DOM load): never wipe local cache.
+        if (!force && getEnabledMode() === "current" && !acc.accountId && !acc.accountHandle) {{
+          return;
+        }}
         await replaceIdsInIdb([]);
         GM_setValue("last_etag", "");
         GM_setValue("last_sync_ts", Date.now());
@@ -981,75 +991,214 @@ def render_userscript(server_url: str, token: str, connect_host: str = "") -> st
     }}
   }}
 
+  function ensureHeartSymbolSprite() {{
+    if (document.getElementById(SOLID_HEART_SYMBOL_ID)) return;
+    const host = document.body || document.documentElement;
+    if (!host) return;
+    const ns = "http://www.w3.org/2000/svg";
+    let svg = document.getElementById("gdlm-icon-sprite");
+    if (!svg) {{
+      svg = document.createElementNS(ns, "svg");
+      svg.id = "gdlm-icon-sprite";
+      svg.setAttribute("aria-hidden", "true");
+      svg.style.cssText = "position:absolute;width:0;height:0;overflow:hidden;pointer-events:none;";
+      host.appendChild(svg);
+    }}
+    const sym = document.createElementNS(ns, "symbol");
+    sym.id = SOLID_HEART_SYMBOL_ID;
+    sym.setAttribute("viewBox", "0 0 24 24");
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("fill-rule", "evenodd");
+    path.setAttribute("clip-rule", "evenodd");
+    path.setAttribute("d", NEW_SOLID_HEART_PATH);
+    sym.appendChild(path);
+    svg.appendChild(sym);
+  }}
+
+  function getUseHref(useEl) {{
+    if (!useEl) return "";
+    return String(useEl.getAttribute("href") || useEl.getAttribute("xlink:href") || "");
+  }}
+
+  function setUseHref(useEl, val) {{
+    if (!useEl) return;
+    if (useEl.hasAttribute("href") || !useEl.hasAttribute("xlink:href")) {{
+      useEl.setAttribute("href", val);
+    }}
+    if (useEl.hasAttribute("xlink:href")) {{
+      useEl.setAttribute("xlink:href", val);
+    }}
+  }}
+
+  function classifyHeartButton(btn) {{
+    if (!btn) return null;
+    const tid = btn.getAttribute("data-testid");
+    if (tid === "unlike") return "liked";
+    if (tid === "like") return "unliked";
+
+    const useEl = btn.querySelector("svg use");
+    const useHref = getUseHref(useEl);
+    const svgIcon = btn.querySelector("svg[data-icon]")?.getAttribute("data-icon") || "";
+    const isHeartSvg =
+      svgIcon === "icon-heart" ||
+      svgIcon === "icon-heart-fill" ||
+      useHref === "#icon-heart" ||
+      useHref === "#icon-heart-fill" ||
+      useHref === `#${{SOLID_HEART_SYMBOL_ID}}`;
+    if (!isHeartSvg) return null;
+
+    if (
+      btn.getAttribute("aria-pressed") === "true" ||
+      svgIcon === "icon-heart-fill" ||
+      useHref === "#icon-heart-fill"
+    ) {{
+      return "liked";
+    }}
+    return "unliked";
+  }}
+
+  function findArticleHeartButtons(article) {{
+    let likeBtn = null;
+    let unlikeBtn = null;
+
+    const legacyUnlike = article.querySelector('[data-testid="unlike"]');
+    if (legacyUnlike && legacyUnlike.closest("article") === article) {{
+      unlikeBtn = legacyUnlike;
+    }}
+    const legacyLike = article.querySelector('[data-testid="like"]');
+    if (legacyLike && legacyLike.closest("article") === article) {{
+      likeBtn = legacyLike;
+    }}
+    if (unlikeBtn || likeBtn) {{
+      return {{ likeBtn, unlikeBtn }};
+    }}
+
+    const candidates = article.querySelectorAll('button, [role="button"]');
+    for (const btn of candidates) {{
+      if (btn.closest("article") !== article) continue;
+      const kind = classifyHeartButton(btn);
+      if (kind === "liked") {{
+        unlikeBtn = btn;
+        break;
+      }}
+      if (kind === "unliked" && !likeBtn) {{
+        likeBtn = btn;
+      }}
+    }}
+    return {{ likeBtn, unlikeBtn }};
+  }}
+
+  function isInsideNestedQuote(el, article) {{
+    if (el.closest("article") !== article) return true;
+    const nestedQuote = el.closest('[role="link"], blockquote');
+    return Boolean(nestedQuote && nestedQuote !== el && article.contains(nestedQuote));
+  }}
+
   function extractTweetIdFromArticle(article) {{
     const timeLinks = article.querySelectorAll('a[href*="/status/"]');
+    // 1. Legacy X web: status link wrapping <time>
     for (const a of timeLinks) {{
       if (a.querySelector("time")) {{
-        const nestedQuote = a.closest('[role="link"]');
-        if (nestedQuote && nestedQuote !== a && article.contains(nestedQuote)) {{
-          continue;
-        }}
+        if (isInsideNestedQuote(a, article)) continue;
         const m = (a.getAttribute("href") || "").match(/\\/status\\/(\\d{{5,25}})/);
         if (m) return m[1];
       }}
     }}
+    // 2. New X web timelines (Home / Profile / Search): timestamp link with id="...-time"
+    for (const a of timeLinks) {{
+      if (String(a.id || "").endsWith("-time")) {{
+        if (isInsideNestedQuote(a, article)) continue;
+        const m = (a.getAttribute("href") || "").match(/\\/status\\/(\\d{{5,25}})/);
+        if (m) return m[1];
+      }}
+    }}
+    // 3. New X web detail page & general direct status links (/user/status/<id>)
+    for (const a of timeLinks) {{
+      if (isInsideNestedQuote(a, article)) continue;
+      const m = (a.getAttribute("href") || "").match(/^\\/[^/]+\\/status\\/(\\d{{5,25}})\\/?$/);
+      if (m) return m[1];
+    }}
+    // 4. Detail page URL fallback
     const locMatch = location.pathname.match(/\\/status\\/(\\d{{5,25}})/);
-    if (locMatch && article.querySelector('a[href*="/analytics"]')) {{
+    if (locMatch && article.querySelector('a[href*="/analytics"], a[href*="/quotes"]')) {{
       return locMatch[1];
     }}
+    // 5. General fallback (excluding nested articles)
     for (const a of timeLinks) {{
+      if (a.closest("article") !== article) continue;
       const m = (a.getAttribute("href") || "").match(/\\/status\\/(\\d{{5,25}})/);
       if (m) return m[1];
     }}
     return null;
   }}
 
+  function clearArchivedMark(btn, restoreIcon) {{
+    if (!btn) return;
+    if (!btn.classList.contains("gdlm-archived-like") && !btn.dataset.gdlmArchived) return;
+    btn.classList.remove("gdlm-archived-like");
+    delete btn.dataset.gdlmArchived;
+    btn.removeAttribute("title");
+    const useEl = btn.querySelector("svg use");
+    if (useEl && "gdlmOrigHref" in useEl.dataset) {{
+      if (restoreIcon && useEl.dataset.gdlmOrigHref) {{
+        setUseHref(useEl, useEl.dataset.gdlmOrigHref);
+      }}
+      delete useEl.dataset.gdlmOrigHref;
+    }}
+    const svgPath = btn.querySelector("svg path");
+    if (svgPath && "gdlmOrigD" in svgPath.dataset) {{
+      if (restoreIcon && svgPath.dataset.gdlmOrigD) {{
+        svgPath.setAttribute("d", svgPath.dataset.gdlmOrigD);
+      }}
+      delete svgPath.dataset.gdlmOrigD;
+    }}
+  }}
+
   function markArticle(article) {{
     const tweetId = extractTweetIdFromArticle(article);
     if (!tweetId) return;
 
-    const unlikeBtn = article.querySelector('[data-testid="unlike"]');
+    const {{ likeBtn, unlikeBtn }} = findArticleHeartButtons(article);
     if (unlikeBtn) {{
-      if (unlikeBtn.classList.contains("gdlm-archived-like") || unlikeBtn.dataset.gdlmArchived) {{
-        unlikeBtn.classList.remove("gdlm-archived-like");
-        delete unlikeBtn.dataset.gdlmArchived;
-        unlikeBtn.removeAttribute("title");
-        const svgPath = unlikeBtn.querySelector("svg path");
-        if (svgPath) delete svgPath.dataset.gdlmOrigD;
-      }}
+      clearArchivedMark(unlikeBtn, false);
       return;
     }}
-
-    const likeBtn = article.querySelector('[data-testid="like"]');
     if (!likeBtn) return;
 
     if (!likedSet.has(tweetId)) {{
-      if (likeBtn.classList.contains("gdlm-archived-like") || likeBtn.dataset.gdlmArchived) {{
-        likeBtn.classList.remove("gdlm-archived-like");
-        delete likeBtn.dataset.gdlmArchived;
-        likeBtn.removeAttribute("title");
-        const svgPath = likeBtn.querySelector("svg path");
-        if (svgPath && "gdlmOrigD" in svgPath.dataset) {{
-          if (svgPath.dataset.gdlmOrigD) svgPath.setAttribute("d", svgPath.dataset.gdlmOrigD);
-          delete svgPath.dataset.gdlmOrigD;
-        }}
-      }}
+      clearArchivedMark(likeBtn, true);
       return;
     }}
 
     likeBtn.classList.add("gdlm-archived-like");
     likeBtn.dataset.gdlmArchived = "1";
     likeBtn.title = "已在 gallery-dl-manager 历史喜欢/存档中（X 未显示红心），无需重复点赞";
+
+    const useEl = likeBtn.querySelector("svg use");
+    if (useEl) {{
+      ensureHeartSymbolSprite();
+      const curHref = getUseHref(useEl);
+      if (curHref !== `#${{SOLID_HEART_SYMBOL_ID}}`) {{
+        if (!useEl.dataset.gdlmOrigHref) useEl.dataset.gdlmOrigHref = curHref;
+        setUseHref(useEl, `#${{SOLID_HEART_SYMBOL_ID}}`);
+      }}
+      return;
+    }}
+
     const svgPath = likeBtn.querySelector("svg path");
-    if (svgPath && svgPath.getAttribute("d") !== SOLID_HEART_PATH) {{
-      if (!svgPath.dataset.gdlmOrigD) svgPath.dataset.gdlmOrigD = svgPath.getAttribute("d") || "";
-      svgPath.setAttribute("d", SOLID_HEART_PATH);
+    if (svgPath) {{
+      const isNewIcon = likeBtn.querySelector('svg[data-icon="icon-heart"]') !== null;
+      const targetD = isNewIcon ? NEW_SOLID_HEART_PATH : SOLID_HEART_PATH;
+      if (svgPath.getAttribute("d") !== targetD) {{
+        if (!svgPath.dataset.gdlmOrigD) svgPath.dataset.gdlmOrigD = svgPath.getAttribute("d") || "";
+        svgPath.setAttribute("d", targetD);
+      }}
     }}
   }}
 
   function scanVisibleTweets() {{
     rafScheduled = false;
-    document.querySelectorAll('article[data-testid="tweet"]').forEach(markArticle);
+    document.querySelectorAll("article").forEach(markArticle);
   }}
 
   function scheduleScan() {{
@@ -1299,9 +1448,9 @@ def render_userscript(server_url: str, token: str, connect_host: str = "") -> st
   document.addEventListener(
     "click",
     (e) => {{
-      const btn = e.target?.closest?.('[data-testid="like"]');
-      if (!btn) return;
-      const article = btn.closest('article[data-testid="tweet"]');
+      const btn = e.target?.closest?.('[data-testid="like"], button, [role="button"]');
+      if (!btn || classifyHeartButton(btn) !== "unliked") return;
+      const article = btn.closest("article");
       if (!article) return;
       const tweetId = extractTweetIdFromArticle(article);
       if (tweetId) {{
@@ -1340,6 +1489,11 @@ def render_userscript(server_url: str, token: str, connect_host: str = "") -> st
   }});
 
   const observer = new MutationObserver(() => scheduleScan());
-  observer.observe(document.body, {{ childList: true, subtree: true }});
+  observer.observe(document.body, {{
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["aria-pressed", "data-testid"],
+  }});
 }})();
 """
