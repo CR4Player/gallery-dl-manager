@@ -11,3 +11,11 @@ Thumbs.db
 *.db*
 tmp/
 .tmp/
+.tmp-*
+.claude/
+.vscode/
+.idea/
+*.log
+.venv/
+venv/
+*.egg-info/
